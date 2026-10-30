@@ -84,6 +84,10 @@ final class LibraryModel: ObservableObject {
         if let id = previewID, !assets.contains(where: { $0.id == id }) { previewID = nil }
     }
     func record(_ id: String) -> MediaRecord? { records.first { $0.id == id } }
+    func showTag(_ tag: String) {
+        section = .tag(tag)
+        query = LibraryQuery()
+    }
     func tags(for id: String) -> [String] { record(id)?.tags ?? [] }
     func count(tag: String) -> Int { records.filter { record in record.tags.contains { TagPath.includes(tag, $0) } }.count }
     func reloadRecords() throws {

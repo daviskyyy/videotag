@@ -5,21 +5,21 @@ import UniformTypeIdentifiers
 struct TagChip: View {
     let text: String
     var selected = false
-    var remove = false
+    var onRemove: (() -> Void)? = nil
     let action: () -> Void
     @State private var hovered = false
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Text("# " + text).lineLimit(1)
-                if remove { Image(systemName: "xmark").font(.system(size: 9)) }
-            }.font(.callout).padding(.horizontal, 9).padding(.vertical, 6)
-                .foregroundStyle(hovered || selected ? VideotagPalette.hover : Color.secondary)
-                .background(Capsule().fill(selected ? VideotagPalette.accent.opacity(0.18) : hovered ? VideotagPalette.soft : .clear))
-                .overlay(Capsule().stroke(selected ? VideotagPalette.accent.opacity(0.4) : .clear, lineWidth: 1))
-                .contentShape(Capsule())
-        }.buttonStyle(.plain).onHover { hovered = $0 }
-            .help(remove ? "移除标签，保留文件" : text)
+        HStack(spacing: 4) {
+            Button(action: action) { Text("# " + text).lineLimit(1) }
+                .buttonStyle(.plain)
+            if let onRemove {
+                Button(action: onRemove) { Image(systemName: "xmark").font(.system(size: 9)).frame(width: 20, height: 20).contentShape(Rectangle()) }
+                    .buttonStyle(.plain).help("移除标签，保留文件").accessibilityLabel("移除标签 \(text)")
+            }
+        }.font(.callout).padding(.horizontal, 9).padding(.vertical, 5)
+            .foregroundStyle(hovered || selected ? VideotagPalette.hover : Color.secondary)
+            .background(RoundedRectangle(cornerRadius: 5).fill(selected ? VideotagPalette.accent.opacity(0.18) : hovered ? VideotagPalette.soft : .clear))
+            .onHover { hovered = $0 }.help(text)
     }
 }
 
@@ -65,7 +65,7 @@ struct TagEditor: View {
             }
             if ids.count > 1 { Text("添加或移除会应用于这 \(ids.count) 项素材").font(.caption).foregroundStyle(.secondary) }
             ForEach(tags, id: \.self) { tag in
-                HStack { TagChip(text: tag, remove: true) { model.changeTags(ids: ids, remove: [tag]) }; Spacer() }
+                HStack { TagChip(text: tag, onRemove: { model.changeTags(ids: ids, remove: [tag]) }) { model.showTag(tag) }; Spacer() }
             }
         }
     }
@@ -133,7 +133,7 @@ struct CollectionSheet: View {
                 TagInput(text: $tagInput, suggestions: parent.tagPaths) { addTag() }.frame(width: 220, height: 28)
                 Button("添加") { addTag() }
                 ScrollView(.horizontal) {
-                    HStack { ForEach(tags, id: \.self) { tag in TagChip(text: tag, selected: true, remove: true) { tags.removeAll { $0 == tag } } } }
+                    HStack { ForEach(tags, id: \.self) { tag in TagChip(text: tag, selected: true, onRemove: { tags.removeAll { $0 == tag } }) { } } }
                 }.frame(maxWidth: .infinity, maxHeight: 32)
             }
             VStack(alignment: .leading, spacing: 4) {

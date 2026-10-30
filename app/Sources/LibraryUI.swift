@@ -6,10 +6,21 @@ let sage = NSColor(srgbRed: 88.0/255, green: 117.0/255, blue: 101.0/255, alpha: 
 
 // Own background marquee selection; item clicks, modifier selection and file drags
 // stay with NSCollectionView's native event handling.
+final class SelectionOverlay: NSView {
+    var selectionRect: NSRect = .zero { didSet { needsDisplay = true } }
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        guard !selectionRect.isEmpty else { return }
+        sage.withAlphaComponent(0.12).setFill(); selectionRect.fill()
+        sage.setStroke(); let path = NSBezierPath(rect: selectionRect.insetBy(dx: 0.5, dy: 0.5)); path.lineWidth = 1; path.stroke()
+    }
+}
+
 final class MarqueeCollectionView: NSCollectionView {
     var interactionEnabled = true
     var onSelection: ((Set<IndexPath>, Int?) -> Void)?
-    private let marquee = CAShapeLayer()
+    let marquee = SelectionOverlay()
     override func selectAll(_ sender: Any?) {
         guard interactionEnabled else { return }
         super.selectAll(sender)
@@ -17,6 +28,7 @@ final class MarqueeCollectionView: NSCollectionView {
     }
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(NSSize(width: newSize.width, height: max(newSize.height, enclosingScrollView?.contentSize.height ?? 0)))
+        marquee.frame = bounds
     }
     override func mouseDown(with event: NSEvent) {
         guard interactionEnabled else { return }
@@ -30,20 +42,16 @@ final class MarqueeCollectionView: NSCollectionView {
         let baseline = adding ? selectionIndexPaths : []
         selectionIndexPaths = baseline
         onSelection?(baseline, nil)
-        wantsLayer = true
-        marquee.fillColor = sage.withAlphaComponent(0.12).cgColor
-        marquee.strokeColor = sage.cgColor
-        marquee.lineWidth = 1
-        layer?.addSublayer(marquee)
-        defer { marquee.removeFromSuperlayer() }
+        marquee.frame = bounds
+        addSubview(marquee, positioned: .above, relativeTo: nil)
+        defer { marquee.removeFromSuperview(); marquee.selectionRect = .zero }
         while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
             if next.type == .leftMouseUp { break }
             autoscroll(with: next)
             let point = convert(next.locationInWindow, from: nil)
             let rect = NSRect(x: min(anchor.x, point.x), y: min(anchor.y, point.y), width: abs(point.x-anchor.x), height: abs(point.y-anchor.y))
-            CATransaction.begin(); CATransaction.setDisableActions(true)
-            marquee.path = CGPath(rect: rect, transform: nil)
-            CATransaction.commit()
+            marquee.selectionRect = rect
+            marquee.displayIfNeeded()
             var selected = baseline
             for index in 0..<numberOfItems(inSection: 0) {
                 let path = IndexPath(item: index, section: 0)

@@ -56,3 +56,5 @@
 !/app/Tools/build-icon.sh
 
 !/app/Tools/test-discovery.sh
+
+!/app/Tools/test-interactions.sh

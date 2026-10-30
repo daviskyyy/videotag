@@ -52,6 +52,11 @@ final class ClipModel: ObservableObject {
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 60000), toleranceBefore: .zero, toleranceAfter: .zero)
         position = seconds
     }
+    func scrub(fraction: Double) {
+        guard url != nil else { return }
+        player.pause(); isPlaying = false
+        seek(min(duration, max(0, fraction * duration)))
+    }
     func dragHandle(left: Bool, fraction: Double) {
         player.pause()
         let t = min(duration, max(0, fraction * duration))
@@ -97,6 +102,11 @@ struct RangeTrack: View {
                 Rectangle().fill(.black.opacity(0.65)).frame(width: max(0, width-right), height: 48).offset(x: right+12)
                 RoundedRectangle(cornerRadius: 3).stroke(VideotagPalette.accent, lineWidth: 2).frame(width: max(1, right-left), height: 48).offset(x: left+12)
                 Rectangle().fill(.white).frame(width: 2, height: 48).shadow(color: .black, radius: 1).offset(x: 12 + min(width, max(0, model.position/model.duration*width)))
+                // A separate hit plane below the handles keeps scrubbing from trimming.
+                Color.clear.frame(width: width, height: 48).contentShape(Rectangle()).offset(x: 12)
+                    .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("track"))
+                        .onChanged { model.scrub(fraction: ($0.location.x - 12) / width) })
+                    .help("点击或拖动查看对应时间的画面，不改变截取范围")
                 handle(left: true, width: width).offset(x: left)
                 handle(left: false, width: width).offset(x: right)
             }.coordinateSpace(name: "track")
