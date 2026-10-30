@@ -54,3 +54,5 @@
 !/app/Tools/
 /app/Tools/*
 !/app/Tools/build-icon.sh
+
+!/app/Tools/test-discovery.sh

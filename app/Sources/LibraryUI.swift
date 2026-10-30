@@ -69,7 +69,7 @@ final class AssetCollectionItem: NSCollectionViewItem {
         picture.translatesAutoresizingMaskIntoConstraints = false
         picture.imageScaling = .scaleProportionallyUpOrDown
         picture.wantsLayer = true
-        picture.layer?.backgroundColor = NSColor.black.cgColor
+        picture.layer?.backgroundColor = NSColor.clear.cgColor
         picture.layer?.cornerRadius = 6
         picture.layer?.masksToBounds = true
         filename.font = .systemFont(ofSize: 12, weight: .medium)
@@ -96,6 +96,7 @@ final class AssetCollectionItem: NSCollectionViewItem {
     }
 
     func configure(_ asset: LibraryAsset, model: LibraryModel) {
+        if model.isDiscovery { model.requestDiscoveryThumbnail(asset) }
         filename.stringValue = asset.url.lastPathComponent
         filename.toolTip = asset.url.lastPathComponent
         if let image = model.thumbnails[asset.id] { picture.image = image }
@@ -103,16 +104,17 @@ final class AssetCollectionItem: NSCollectionViewItem {
         let duration = model.durations[asset.id].map { String(format: " · %.1f 秒", $0) } ?? ""
         facts.stringValue = model.failures.contains(asset.id) ? "预览读取失败" : (asset.isVideo ? "视频" : "图片") + duration
         if let state = model.availability[asset.id], state != .available { facts.stringValue = state.rawValue + " · " + facts.stringValue }
-        if let tag = model.tags(for: asset.id).first { facts.stringValue += " · #" + tag }
+        if model.isDiscovery { facts.stringValue += " · " + asset.url.deletingLastPathComponent().lastPathComponent }
+        else if let tag = model.tags(for: asset.id).first { facts.stringValue += " · #" + tag }
         facts.lineBreakMode = .byTruncatingTail
         view.setAccessibilityLabel(asset.url.lastPathComponent)
         view.toolTip = asset.url.path
     }
 
     private func updateSelection() {
-        view.layer?.borderColor = (isSelected ? sage : NSColor.separatorColor).cgColor
-        view.layer?.borderWidth = isSelected ? 2 : 1
-        view.layer?.backgroundColor = (isSelected ? sage.withAlphaComponent(0.10) : NSColor.controlBackgroundColor).cgColor
+        view.layer?.borderColor = (isSelected ? sage : NSColor.clear).cgColor
+        view.layer?.borderWidth = isSelected ? 2 : 0
+        view.layer?.backgroundColor = (isSelected ? sage.withAlphaComponent(0.10) : NSColor.clear).cgColor
     }
 }
 
@@ -164,7 +166,7 @@ struct NativeAssetGrid: NSViewRepresentable {
         defer { coordinator.syncing = false }
         let ids = model.assets.map(\.id)
         if let layout = collection.collectionViewLayout as? NSCollectionViewFlowLayout {
-            let size = NSSize(width: model.cellWidth, height: model.cellWidth * 0.66 + 56)
+            let size = NSSize(width: model.cellWidth, height: model.cellWidth + 56)
             if layout.itemSize != size { layout.itemSize = size; layout.invalidateLayout() }
         }
         if coordinator.ids != ids { coordinator.ids = ids; collection.reloadData() }

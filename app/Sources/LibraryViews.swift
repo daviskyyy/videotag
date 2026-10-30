@@ -77,65 +77,154 @@ struct TagEditor: View {
 
 struct CollectionSheet: View {
     @ObservedObject var parent: LibraryModel
-    @StateObject private var discovered: LibraryModel
+    @StateObject private var discovery: DiscoveryModel
     @Environment(\.dismiss) private var dismiss
     @State private var tags: [String]
     @State private var tagInput = ""
+    @State private var source = "文件夹"
     init(parent: LibraryModel) {
         self.parent = parent
-        _discovered = StateObject(wrappedValue: LibraryModel(discovery: true, store: parent.store))
+        _discovery = StateObject(wrappedValue: DiscoveryModel(store: parent.store))
         if case .tag(let tag) = parent.section { _tags = State(initialValue: [tag]) } else { _tags = State(initialValue: []) }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("收录素材").font(.title3.weight(.semibold)); Spacer()
-                Text("影片文件夹 · \(discovered.assets.count) 项").foregroundStyle(.secondary)
+                Label("收录素材", systemImage: "plus.circle").font(.title3.weight(.semibold)); Spacer()
+                Text("只保存索引，文件保持原名原位").font(.callout).foregroundStyle(.secondary)
             }
-            Text("选择需要管理的素材，只保存索引，文件保持原名原位。").font(.callout).foregroundStyle(.secondary)
             HStack {
-                Text("已选 \(discovered.selection.count) 项").font(.callout)
-                Button("全选") { discovered.selection = Set(discovered.assets.map(\.id)) }
-                Button("取消选择") { discovered.selection = [] }
+                Button("选择文件…") { discovery.chooseFiles() }.disabled(discovery.scanning)
+                Picker("发现方式", selection: $source) {
+                    Text("选择文件夹").tag("文件夹")
+                    Text("扫描这台 Mac").tag("扫描")
+                }.pickerStyle(.segmented).frame(width: 300).disabled(discovery.scanning)
                 Spacer()
-                Button("选择其他文件…") { chooseFiles() }
+                if discovery.scanning { Button("停止扫描") { discovery.stop() } }
+                Button("清空候选") { discovery.clear() }.disabled(discovery.scanning || discovery.allAssets.isEmpty)
             }
-            NativeAssetGrid(model: discovered).frame(minHeight: 320)
+            if source == "文件夹" {
+                HStack {
+                    Toggle("包含子文件夹", isOn: $discovery.includeSubfolders).toggleStyle(.checkbox)
+                    Button("选择文件夹并查找…") { discovery.chooseFolders() }.buttonStyle(.borderedProminent)
+                    Spacer()
+                    Text("支持多选文件夹").font(.caption).foregroundStyle(.secondary)
+                }.disabled(discovery.scanning)
+            } else {
+                HStack(alignment: .top, spacing: 12) {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 16) {
+                            ForEach($discovery.scopes) { $scope in
+                                Toggle(scope.title, isOn: $scope.enabled).toggleStyle(.checkbox).help(scope.url.path)
+                            }
+                        }.padding(.vertical, 4)
+                    }
+                    Button("添加位置…") { discovery.addScopes() }
+                    Button("开始扫描") { discovery.start(roots: discovery.scopes.filter(\.enabled).map(\.url), recursive: true) }
+                        .buttonStyle(.borderedProminent).disabled(!discovery.scopes.contains { $0.enabled })
+                }.disabled(discovery.scanning)
+            }
+            Text("跳过系统、应用包、缓存与照片图库内部；无法读取的位置会计数提示。扫描结果需选择并确认后才收录。")
+                .font(.caption).foregroundStyle(.secondary)
+            Divider()
+            DiscoveryResults(discovery: discovery)
             HStack {
                 Text("收录时添加标签").font(.callout)
-                TagInput(text: $tagInput, suggestions: parent.tagPaths) { addTag() }.frame(width: 240, height: 28)
+                TagInput(text: $tagInput, suggestions: parent.tagPaths) { addTag() }.frame(width: 220, height: 28)
                 Button("添加") { addTag() }
                 ScrollView(.horizontal) {
                     HStack { ForEach(tags, id: \.self) { tag in TagChip(text: tag, selected: true, remove: true) { tags.removeAll { $0 == tag } } } }
                 }.frame(maxWidth: .infinity, maxHeight: 32)
             }
-            HStack {
-                if discovered.loading { ProgressView().controlSize(.small) }
-                Text(discovered.status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("收录 \(discovered.selection.count) 项") {
-                    let assets = discovered.assets.filter { discovered.selection.contains($0.id) }
-                    if parent.collect(assets, tags: tags) { dismiss() }
-                }.buttonStyle(.borderedProminent).disabled(discovered.selection.isEmpty).keyboardShortcut(.defaultAction)
-            }
-        }.padding(20).frame(width: 880, height: 610).tint(VideotagPalette.accent)
-            .task { discovered.reload() }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    if discovery.scanning { ProgressView().controlSize(.small) }
+                    Text(discovery.status).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("取消") { discovery.stop(); dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("收录 \(discovery.grid.selection.count) 项") {
+                        discovery.stop()
+                        if parent.collect(discovery.selectedAssets, tags: tags) { dismiss() }
+                    }.buttonStyle(.borderedProminent).disabled(discovery.grid.selection.isEmpty).keyboardShortcut(.defaultAction)
+                }
+                if !discovery.currentDirectory.isEmpty {
+                    Text(discovery.currentDirectory).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(discovery.currentDirectory)
+                }
+            }.frame(height: 48, alignment: .top)
+        }.padding(20).frame(width: 1000, height: 730).tint(VideotagPalette.accent)
+            .onDisappear { discovery.stop(); discovery.grid.stopDiscoveryPreviews() }
             .alert("未能完成收录", isPresented: Binding(get: { parent.error != nil }, set: { if !$0 { parent.error = nil } })) { Button("好") { parent.error = nil } } message: { Text(parent.error ?? "") }
     }
     private func addTag() {
         do { let normalized = try TagPath.normalize(tagInput); if !tags.contains(normalized) { tags.append(normalized) }; tagInput = "" }
         catch { parent.error = error.localizedDescription }
     }
-    private func chooseFiles() {
-        let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.allowedContentTypes = [.movie, .image]
-        guard panel.runModal() == .OK else { return }
-        for url in panel.urls {
-            let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType
-            let asset = LibraryAsset(url: url, isVideo: type?.conforms(to: .movie) == true)
-            if !discovered.assets.contains(where: { $0.id == asset.id }) { discovered.assets.append(asset) }
-            discovered.selection.insert(asset.id)
+}
+
+struct DiscoveryResults: View {
+    @ObservedObject var discovery: DiscoveryModel
+    @ObservedObject private var grid: LibraryModel
+    init(discovery: DiscoveryModel) { self.discovery = discovery; self.grid = discovery.grid }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("候选 \(discovery.allAssets.count) 项 · 当前 \(grid.assets.count) 项 · 已选 \(grid.selection.count) 项").font(.caption).foregroundStyle(.secondary)
+                Button("全选当前结果") { grid.selection = Set(grid.assets.map(\.id)) }.font(.caption)
+                Button("取消选择") { grid.selection = [] }.font(.caption)
+                Spacer()
+            }
+            HStack {
+                TextField("搜索文件名或路径", text: $discovery.search).textFieldStyle(.roundedBorder).frame(width: 230)
+                Picker("类型", selection: $discovery.kind) {
+                    Text("全部").tag("全部"); Text("视频").tag("视频"); Text("图片").tag("图片")
+                }.labelsHidden().frame(width: 95)
+                Picker("所在文件夹", selection: $discovery.folder) {
+                    Text("全部位置").tag("")
+                    ForEach(discovery.folders, id: \.self) { path in Text(path).tag(path) }
+                }.lineLimit(1)
+            }
+            HStack(spacing: 12) {
+                NativeAssetGrid(model: grid)
+                    .overlay {
+                        if grid.assets.isEmpty {
+                            Text(discovery.scanning ? "正在查找素材…" : "选择文件、文件夹或扫描位置，候选素材会显示在这里")
+                                .foregroundStyle(.secondary).padding().allowsHitTesting(false)
+                        }
+                    }
+                if let asset = grid.preview {
+                    DiscoveryPreview(asset: asset).frame(width: 210)
+                }
+            }.frame(maxHeight: .infinity)
+        }.frame(maxHeight: .infinity)
+    }
+}
+
+struct DiscoveryPreview: View {
+    let asset: LibraryAsset
+    @State private var player: AVPlayer?
+    @State private var image: NSImage?
+    @State private var unavailable = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Group {
+                if let player { VideoPlayer(player: player) }
+                else if let image { Image(nsImage: image).resizable().scaledToFit() }
+                else { Text(unavailable ? "文件暂不可用，请先在 Finder 确认已下载" : "正在读取预览…").font(.caption).foregroundStyle(.secondary).padding() }
+            }.frame(height: 230)
+            Text(asset.url.lastPathComponent).font(.callout).lineLimit(2)
+            Text(asset.url.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary).lineLimit(3).textSelection(.enabled).help(asset.url.path)
+            Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([asset.url]) }
+            Spacer()
         }
+        .task(id: asset.id) {
+            player?.pause(); player = nil; image = nil; unavailable = false
+            guard (try? FileDelivery.prepare([asset])) != nil else { unavailable = true; return }
+            if asset.isVideo { player = AVPlayer(url: asset.url) }
+            else if let result = try? await MediaCatalog.thumbnail(asset) {
+                guard !Task.isCancelled else { return }; image = NSImage(cgImage: result.0, size: .zero)
+            } else { unavailable = true }
+        }
+        .onDisappear { player?.pause(); player = nil }
     }
 }
 
@@ -321,7 +410,7 @@ struct LibraryView: View {
                     if !navOpen { Button { navOpen = true } label: { Image(systemName: "sidebar.left") }.buttonStyle(.plain) }
                     Text(model.section.title).font(.title3.weight(.semibold)).lineLimit(1)
                     Text("\(model.assets.count)").foregroundStyle(.secondary)
-                    Button("收录") { collectOpen = true }.buttonStyle(.borderedProminent).disabled(model.store == nil)
+                    Button { collectOpen = true } label: { Label("收录素材", systemImage: "plus") }.buttonStyle(.borderedProminent).disabled(model.store == nil)
                     Spacer(minLength: 8)
                     if !model.previewOpen { Button { model.previewOpen = true } label: { Image(systemName: "sidebar.right") }.buttonStyle(.plain).help("展开预览") }
                 }.padding(18)
@@ -354,7 +443,7 @@ struct LibraryView: View {
                             VStack(spacing: 10) {
                                 Image(systemName: "photo.on.rectangle.angled").font(.system(size: 30)).foregroundStyle(.tertiary)
                                 Text(model.records.isEmpty ? "还没有收录素材" : "没有符合条件的素材").foregroundStyle(.secondary)
-                                if model.records.isEmpty { Text("点击标题旁的「收录」，选择需要管理的图片和视频").font(.caption).foregroundStyle(.secondary) }
+                                if model.records.isEmpty { Text("点击「收录素材」，选择文件、文件夹或扫描位置").font(.caption).foregroundStyle(.secondary) }
                             }.allowsHitTesting(false)
                         }
                     }

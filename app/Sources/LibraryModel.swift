@@ -33,6 +33,33 @@ final class LibraryModel: ObservableObject {
     let store: LibraryStore?
     var clipDrafts: [String: ClipDraft] = [:]
     private var task: Task<Void, Never>?
+    private var discoveryPreviewGeneration = UUID()
+    private var discoveryPreviews: [String: Task<Void, Never>] = [:]
+    func requestDiscoveryThumbnail(_ asset: LibraryAsset) {
+        guard isDiscovery, discoveryPreviews.count < 6, thumbnails[asset.id] == nil, !failures.contains(asset.id), discoveryPreviews[asset.id] == nil else { return }
+        let token = discoveryPreviewGeneration
+        discoveryPreviews[asset.id] = Task { [weak self] in
+            defer { if self?.discoveryPreviewGeneration == token { self?.discoveryPreviews.removeValue(forKey: asset.id) } }
+            do {
+                let (image, duration) = try await MediaCatalog.thumbnail(asset)
+                try Task.checkCancellation()
+                guard let self, self.discoveryPreviewGeneration == token else { return }
+                // Bound discovery-only memory, without touching persistent thumbnail data.
+                if self.thumbnails.count >= 400 {
+                    for key in Array(self.thumbnails.keys).prefix(100) {
+                        self.thumbnails.removeValue(forKey: key); self.durations.removeValue(forKey: key)
+                    }
+                }
+                self.thumbnails[asset.id] = NSImage(cgImage: image, size: .zero)
+                self.durations[asset.id] = duration
+            } catch { if !Task.isCancelled { self?.failures.insert(asset.id) } }
+        }
+    }
+    func stopDiscoveryPreviews() {
+        discoveryPreviewGeneration = UUID()
+        for work in discoveryPreviews.values { work.cancel() }
+        discoveryPreviews.removeAll()
+    }
     var preview: LibraryAsset? { assets.first { $0.id == previewID } }
     var selectedRecords: [MediaRecord] { records.filter { selection.contains($0.id) } }
     var selectedTags: [String] { Array(Set(selectedRecords.flatMap(\.tags))).sorted() }
