@@ -1,0 +1,37 @@
+# Track only the current product source and selected documentation.
+/*
+!/.gitignore
+!/README.md
+!/产品定义.md
+!/技术验证计划.md
+!/新对话交接.md
+!/新对话启动提示词.md
+!/app/
+/app/*
+!/app/README.md
+!/app/build.sh
+!/app/test.sh
+!/app/Sources/
+/app/Sources/*
+!/app/Sources/*.swift
+!/app/Tests/
+/app/Tests/*
+!/app/Tests/*.swift
+
+# Never version local media, user data, binaries or credentials.
+.DS_Store
+*.app/
+*.sqlite
+*.sqlite-*
+*.db
+*.videotag
+*.mov
+*.mp4
+*.m4v
+*.jpg
+*.jpeg
+*.png
+*.heic
+*.log
+.env
+.env.*

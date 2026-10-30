@@ -1,0 +1,243 @@
+import SwiftUI
+import AppKit
+
+enum LibrarySection: Equatable {
+    case all, untagged, tag(String)
+    var title: String {
+        switch self { case .all: return "全部素材"; case .untagged: return "待打标签"; case .tag(let tag): return tag }
+    }
+}
+struct ClipDraft { var start: Double; var end: Double }
+
+@MainActor
+final class LibraryModel: ObservableObject {
+    @Published var assets: [LibraryAsset] = []
+    @Published var records: [MediaRecord] = []
+    @Published var tagPaths: [String] = []
+    @Published var thumbnails: [String: NSImage] = [:]
+    @Published var durations: [String: Double] = [:]
+    @Published var failures: Set<String> = []
+    @Published var availability: [String: FileAvailability] = [:]
+    @Published var selection: Set<String> = []
+    @Published var previewID: String?
+    @Published var previewOpen = false
+    @Published var cellWidth = 180.0
+    @Published var loading = false
+    @Published var mediaBusy = false
+    @Published var status = ""
+    @Published var error: String?
+    @Published var section: LibrarySection = .all { didSet { applyFilters() } }
+    @Published var query = LibraryQuery() { didSet { applyFilters() } }
+    let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies", isDirectory: true)
+    let isDiscovery: Bool
+    let store: LibraryStore?
+    var clipDrafts: [String: ClipDraft] = [:]
+    private var task: Task<Void, Never>?
+    var preview: LibraryAsset? { assets.first { $0.id == previewID } }
+    var selectedRecords: [MediaRecord] { records.filter { selection.contains($0.id) } }
+    var selectedTags: [String] { Array(Set(selectedRecords.flatMap(\.tags))).sorted() }
+
+    init(discovery: Bool = false, store: LibraryStore? = nil) {
+        isDiscovery = discovery
+        do { self.store = try store ?? LibraryStore() }
+        catch { self.store = nil; self.error = error.localizedDescription; status = error.localizedDescription }
+    }
+
+    func applyFilters() {
+        guard !isDiscovery else { return }
+        assets = records.filter { record in
+            switch section {
+            case .untagged: if !record.tags.isEmpty { return false }
+            case .tag(let path): if !record.tags.contains(where: { TagPath.includes(path, $0) }) { return false }
+            case .all: break
+            }
+            return query.matches(record, availability: availability[record.id] ?? .missing)
+        }.map(\.asset)
+        selection.formIntersection(Set(assets.map(\.id)))
+        if let id = previewID, !assets.contains(where: { $0.id == id }) { previewID = nil }
+    }
+    func record(_ id: String) -> MediaRecord? { records.first { $0.id == id } }
+    func tags(for id: String) -> [String] { record(id)?.tags ?? [] }
+    func count(tag: String) -> Int { records.filter { record in record.tags.contains { TagPath.includes(tag, $0) } }.count }
+    func reloadRecords() throws {
+        guard let store else { return }
+        records = try store.records()
+        tagPaths = try store.tags()
+        availability = Dictionary(uniqueKeysWithValues: records.map { ($0.id, FileAvailability.of($0)) })
+        durations = Dictionary(uniqueKeysWithValues: records.compactMap { r in r.duration.map { (r.id, $0) } })
+        applyFilters()
+    }
+
+    func reload() {
+        guard store != nil else { return }
+        task?.cancel(); loading = true
+        task = Task {
+            do {
+                if isDiscovery {
+                    let directory = directory
+                    assets = try await Task.detached { try MediaCatalog.discover(in: directory) }.value
+                    try Task.checkCancellation()
+                    selection.formIntersection(Set(assets.map(\.id)))
+                    status = "仅发现影片文件夹顶层文件，选中后收录"
+                    for asset in assets {
+                        try Task.checkCancellation()
+                        do {
+                            let (image, duration) = try await MediaCatalog.thumbnail(asset)
+                            try Task.checkCancellation()
+                            thumbnails[asset.id] = NSImage(cgImage: image, size: .zero)
+                            durations[asset.id] = duration
+                        } catch { guard !Task.isCancelled else { return }; failures.insert(asset.id) }
+                    }
+                } else if let store {
+                    try store.resolveMovedBookmarks()
+                    try reloadRecords()
+                    for record in records {
+                        try Task.checkCancellation()
+                        if let cached = NSImage(contentsOf: store.thumbnailURL(id: record.id)) { thumbnails[record.id] = cached }
+                        guard availability[record.id] == .available else { continue }
+                        let values = try? record.asset.url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                        let unchanged = record.sourceModifiedAt == values?.contentModificationDate?.timeIntervalSince1970 && record.sourceSize == values?.fileSize.map(Int64.init)
+                        if unchanged, thumbnails[record.id] != nil { continue }
+                        do {
+                            let (image, duration) = try await MediaCatalog.thumbnail(record.asset)
+                            try Task.checkCancellation()
+                            try store.cacheThumbnail(image, id: record.id)
+                            let info = record.isVideo ? try await MediaEngine.inspect(record.asset.url) : nil
+                            let imageSize = record.isVideo ? nil : MediaCatalog.imageDimensions(record.asset.url)
+                            try Task.checkCancellation()
+                            try store.updateMetadata(id: record.id, duration: duration, width: info?.width ?? imageSize.map { Double($0.width) } ?? Double(image.width), height: info?.height ?? imageSize.map { Double($0.height) } ?? Double(image.height), url: record.asset.url)
+                            thumbnails[record.id] = NSImage(cgImage: image, size: .zero)
+                            failures.remove(record.id)
+                        } catch { guard !Task.isCancelled else { return }; failures.insert(record.id) }
+                    }
+                    try reloadRecords()
+                    status = "\(records.count) 项已收录 · 原文件保持原名原位"
+                }
+                loading = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                loading = false; self.error = error.localizedDescription; status = error.localizedDescription
+            }
+        }
+    }
+
+    @discardableResult
+    func collect(_ selected: [LibraryAsset], tags: [String]) -> Bool {
+        do {
+            guard let store else { return false }
+            let added = try store.collect(selected, tags: tags)
+            try reloadRecords()
+            reload()
+            status = "已新增收录 \(added) 项，已有素材不会重复创建"
+            return true
+        } catch { self.error = error.localizedDescription; return false }
+    }
+    func changeTags(ids: Set<String>, add: [String] = [], remove: [String] = []) {
+        do { try store?.editTags(ids: ids, add: add, remove: remove); try reloadRecords(); status = "标签已保存" }
+        catch { self.error = error.localizedDescription }
+    }
+    func createTag(_ tag: String) {
+        do { try store?.createTag(tag); try reloadRecords() }
+        catch { self.error = error.localizedDescription }
+    }
+    func deleteTag(_ tag: String) {
+        let alert = NSAlert()
+        alert.messageText = "删除「\(tag)」及其子标签？"
+        alert.informativeText = "只移除标签，不删除素材或磁盘原文件。"
+        alert.addButton(withTitle: "删除标签"); alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            try store?.deleteTag(tag)
+            if case .tag(let selected) = section, TagPath.includes(tag, selected) { section = .all }
+            try reloadRecords()
+        } catch { self.error = error.localizedDescription }
+    }
+    func relink(_ record: MediaRecord) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = record.isVideo ? [.movie] : [.image]
+        panel.message = "为此素材重新关联原文件，保留标签和收录记录"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try store?.relink(id: record.id, to: url, isVideo: record.isVideo); reload() }
+        catch { self.error = error.localizedDescription }
+    }
+    func exportBackup() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Videotag-索引备份-\(Date().formatted(.iso8601.year().month().day().dateSeparator(.dash))).videotag"
+        panel.title = "备份标签和索引"
+        panel.message = "包含标签、素材位置与缩略图，不包含原视频和图片。"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { guard let store else { return }; try store.archiveData().write(to: url, options: .atomic); status = "索引备份已保存；原素材需单独备份" }
+        catch { self.error = error.localizedDescription }
+    }
+    func restoreBackup() {
+        let panel = NSOpenPanel()
+        panel.title = "恢复标签和索引"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            let archive = try LibraryStore.readArchive(data)
+            let alert = NSAlert()
+            alert.messageText = "恢复 \(archive.records.count) 项素材的索引？"
+            alert.informativeText = "将替换当前 \(records.count) 项的标签和索引。当前索引会先自动备份，磁盘原文件不受影响。"
+            alert.addButton(withTitle: "恢复索引"); alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            try store?.restore(data); reload()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func saveClip(_ record: MediaRecord, start: Double, end: Double, replace: Bool, started: () -> Void, finished: @escaping () -> Void) {
+        guard !mediaBusy, let store else { return }
+        let source = record.asset.url
+        var destination = source
+        if !replace {
+            let panel = NSSavePanel()
+            panel.title = "保存为新视频"
+            panel.allowedContentTypes = [.quickTimeMovie, .mpeg4Movie]
+            panel.directoryURL = source.deletingLastPathComponent()
+            panel.nameFieldStringValue = source.deletingPathExtension().lastPathComponent + "_片段_" + String(Int(Date().timeIntervalSince1970)) + ".mov"
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            destination = url
+        }
+        let tags = self.tags(for: record.id)
+        mediaBusy = true
+        task?.cancel(); loading = false
+        started()
+        Task {
+            var fileSaved = false
+            do {
+                _ = try FileDelivery.prepare([record.asset])
+                let info: MediaInfo
+                if replace { info = try await MediaEngine.replaceCurrentFile(source, start: start, end: end) }
+                else { info = try await MediaEngine.export(source, start: start, end: end, to: destination) }
+                fileSaved = true
+                if !replace { try store.collect([LibraryAsset(url: destination, isVideo: true)], tags: tags) }
+                let saved = try store.records().first { $0.path == destination.path }
+                if let saved {
+                    try store.updateMetadata(id: saved.id, duration: info.duration, width: info.width, height: info.height, url: destination)
+                    let (image, _) = try await MediaCatalog.thumbnail(saved.asset)
+                    try store.cacheThumbnail(image, id: saved.id)
+                    thumbnails[saved.id] = NSImage(cgImage: image, size: .zero)
+                }
+                clipDrafts.removeValue(forKey: record.id)
+                try reloadRecords()
+                status = replace ? "当前视频已修改，标签和素材记录保留" : "新视频已收录，并继承原素材标签"
+                mediaBusy = false
+                finished()
+            } catch {
+                mediaBusy = false
+                self.error = fileSaved ? "文件已保存，但索引或缩略图更新失败，请刷新素材库。\n\(error.localizedDescription)" : error.localizedDescription
+                finished()
+            }
+        }
+    }
+
+    func didSelect(_ indices: Set<IndexPath>, preview index: Int? = nil, showPreview: Bool = true) {
+        selection = Set(indices.compactMap { assets.indices.contains($0.item) ? assets[$0.item].id : nil })
+        if !showPreview {
+            if !selection.contains(previewID ?? "") { previewID = nil }
+            return
+        }
+        if let index, assets.indices.contains(index), selection.contains(assets[index].id) { previewID = assets[index].id; previewOpen = true }
+        else if !selection.contains(previewID ?? "") { previewID = assets.first { selection.contains($0.id) }?.id }
+    }
+}

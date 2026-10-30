@@ -1,0 +1,399 @@
+import SwiftUI
+import AVKit
+import UniformTypeIdentifiers
+
+struct TagChip: View {
+    let text: String
+    var selected = false
+    var remove = false
+    let action: () -> Void
+    @State private var hovered = false
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Text("# " + text).lineLimit(1)
+                if remove { Image(systemName: "xmark").font(.system(size: 9)) }
+            }.font(.callout).padding(.horizontal, 9).padding(.vertical, 6)
+                .foregroundStyle(hovered || selected ? VideotagPalette.hover : Color.secondary)
+                .background(Capsule().fill(selected ? VideotagPalette.accent.opacity(0.18) : hovered ? VideotagPalette.soft : .clear))
+                .overlay(Capsule().stroke(selected ? VideotagPalette.accent.opacity(0.4) : .clear, lineWidth: 1))
+                .contentShape(Capsule())
+        }.buttonStyle(.plain).onHover { hovered = $0 }
+            .help(remove ? "移除标签，保留文件" : text)
+    }
+}
+
+struct TagInput: NSViewRepresentable {
+    @Binding var text: String
+    var suggestions: [String]
+    let submit: () -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> NSComboBox {
+        let combo = NSComboBox()
+        combo.completes = true
+        combo.placeholderString = "输入标签，回车添加"
+        combo.font = .systemFont(ofSize: 13)
+        combo.delegate = context.coordinator
+        combo.target = context.coordinator
+        combo.action = #selector(Coordinator.commit)
+        return combo
+    }
+    func updateNSView(_ combo: NSComboBox, context: Context) {
+        context.coordinator.parent = self
+        if combo.objectValues.compactMap({ $0 as? String }) != suggestions { combo.removeAllItems(); combo.addItems(withObjectValues: suggestions) }
+        if combo.stringValue != text { combo.stringValue = text }
+    }
+    final class Coordinator: NSObject, NSComboBoxDelegate {
+        var parent: TagInput
+        init(_ parent: TagInput) { self.parent = parent }
+        func controlTextDidChange(_ obj: Notification) { if let combo = obj.object as? NSComboBox { parent.text = combo.stringValue } }
+        @objc func commit(_ combo: NSComboBox) { parent.text = combo.stringValue; if !combo.stringValue.isEmpty { parent.submit() } }
+    }
+}
+
+struct TagEditor: View {
+    @ObservedObject var model: LibraryModel
+    let ids: Set<String>
+    @State private var input = ""
+    var tags: [String] { Array(Set(model.records.filter { ids.contains($0.id) }.flatMap(\.tags))).sorted() }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(ids.count > 1 ? "标签 · 已选 \(ids.count) 项" : "标签").font(.headline)
+            HStack {
+                TagInput(text: $input, suggestions: model.tagPaths) { add() }.frame(height: 28)
+                Button { add() } label: { Image(systemName: "plus") }.help("添加标签")
+            }
+            if ids.count > 1 { Text("添加或移除会应用于这 \(ids.count) 项素材").font(.caption).foregroundStyle(.secondary) }
+            ForEach(tags, id: \.self) { tag in
+                HStack { TagChip(text: tag, remove: true) { model.changeTags(ids: ids, remove: [tag]) }; Spacer() }
+            }
+        }
+    }
+    private func add() {
+        guard !input.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        model.changeTags(ids: ids, add: [input]); input = ""
+    }
+}
+
+struct CollectionSheet: View {
+    @ObservedObject var parent: LibraryModel
+    @StateObject private var discovered: LibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var tags: [String]
+    @State private var tagInput = ""
+    init(parent: LibraryModel) {
+        self.parent = parent
+        _discovered = StateObject(wrappedValue: LibraryModel(discovery: true, store: parent.store))
+        if case .tag(let tag) = parent.section { _tags = State(initialValue: [tag]) } else { _tags = State(initialValue: []) }
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("收录素材").font(.title3.weight(.semibold)); Spacer()
+                Text("影片文件夹 · \(discovered.assets.count) 项").foregroundStyle(.secondary)
+            }
+            Text("选择需要管理的素材，只保存索引，文件保持原名原位。").font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Text("已选 \(discovered.selection.count) 项").font(.callout)
+                Button("全选") { discovered.selection = Set(discovered.assets.map(\.id)) }
+                Button("取消选择") { discovered.selection = [] }
+                Spacer()
+                Button("选择其他文件…") { chooseFiles() }
+            }
+            NativeAssetGrid(model: discovered).frame(minHeight: 320)
+            HStack {
+                Text("收录时添加标签").font(.callout)
+                TagInput(text: $tagInput, suggestions: parent.tagPaths) { addTag() }.frame(width: 240, height: 28)
+                Button("添加") { addTag() }
+                ScrollView(.horizontal) {
+                    HStack { ForEach(tags, id: \.self) { tag in TagChip(text: tag, selected: true, remove: true) { tags.removeAll { $0 == tag } } } }
+                }.frame(maxWidth: .infinity, maxHeight: 32)
+            }
+            HStack {
+                if discovered.loading { ProgressView().controlSize(.small) }
+                Text(discovered.status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("收录 \(discovered.selection.count) 项") {
+                    let assets = discovered.assets.filter { discovered.selection.contains($0.id) }
+                    if parent.collect(assets, tags: tags) { dismiss() }
+                }.buttonStyle(.borderedProminent).disabled(discovered.selection.isEmpty).keyboardShortcut(.defaultAction)
+            }
+        }.padding(20).frame(width: 880, height: 610).tint(VideotagPalette.accent)
+            .task { discovered.reload() }
+            .alert("未能完成收录", isPresented: Binding(get: { parent.error != nil }, set: { if !$0 { parent.error = nil } })) { Button("好") { parent.error = nil } } message: { Text(parent.error ?? "") }
+    }
+    private func addTag() {
+        do { let normalized = try TagPath.normalize(tagInput); if !tags.contains(normalized) { tags.append(normalized) }; tagInput = "" }
+        catch { parent.error = error.localizedDescription }
+    }
+    private func chooseFiles() {
+        let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.allowedContentTypes = [.movie, .image]
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType
+            let asset = LibraryAsset(url: url, isVideo: type?.conforms(to: .movie) == true)
+            if !discovered.assets.contains(where: { $0.id == asset.id }) { discovered.assets.append(asset) }
+            discovered.selection.insert(asset.id)
+        }
+    }
+}
+
+struct LibraryPreview: View {
+    @ObservedObject var model: LibraryModel
+    let asset: LibraryAsset?
+    @StateObject private var media = ClipModel()
+    @State private var loadedID: String?
+    @State private var mode = UserDefaults.standard.string(forKey: "videotag.saveMode") ?? "保存为新视频"
+    @AppStorage("videotag.rememberSaveMode") private var remember = false
+    private var previewKey: String {
+        guard let asset else { return "empty" }
+        return asset.id + "|" + asset.url.path + "|" + (model.availability[asset.id]?.rawValue ?? "")
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("预览").font(.headline); Spacer()
+                Button { saveDraft(); model.previewOpen = false } label: { Image(systemName: "sidebar.right") }.buttonStyle(.plain).help("收起预览")
+            }.padding(16)
+            if let asset {
+                VStack(spacing: 10) {
+                    Group {
+                        if asset.isVideo { NativePlayer(player: media.player) }
+                        else if let image = model.thumbnails[asset.id] { Image(nsImage: image).resizable().scaledToFit() }
+                        else { Text("暂时无法预览").foregroundStyle(.white.opacity(0.7)) }
+                    }.frame(height: 220).frame(maxWidth: .infinity).background(.black).clipShape(RoundedRectangle(cornerRadius: 7))
+                    if asset.isVideo {
+                        RangeTrack(model: media).disabled(media.url == nil)
+                        HStack {
+                            Button { if media.isPlaying { media.player.pause() } else { media.playRange() } } label: { Label(media.isPlaying ? "暂停" : "播放", systemImage: media.isPlaying ? "pause.fill" : "play.fill") }
+                                .disabled(media.url == nil)
+                            Spacer()
+                            Text(String(format: "%.2f 秒", media.position)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            if media.dirty, media.url != nil {
+                                Menu {
+                                    Button("保存为新视频") { mode = "保存为新视频" }
+                                    Button("修改当前视频") { mode = "修改当前视频" }
+                                    Divider()
+                                    Toggle("记住选择", isOn: $remember)
+                                } label: { Text("方式") }
+                                Button(mode) { save(asset) }.buttonStyle(.borderedProminent)
+                            }
+                        }.frame(height: 30)
+                    }
+                }.padding(.horizontal, 16).padding(.bottom, 12)
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        TagEditor(model: model, ids: model.selection.count > 1 && model.selection.contains(asset.id) ? model.selection : [asset.id])
+                        VStack(alignment: .leading, spacing: 8) {
+                            if let record = model.record(asset.id) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: model.availability[asset.id] == .available ? "checkmark.circle" : "exclamationmark.circle")
+                                    Text(asset.url.lastPathComponent).lineLimit(2)
+                                }.font(.caption).foregroundStyle(.secondary)
+                                if let width = record.width, let height = record.height {
+                                    Text("\(Int(width))×\(Int(height))" + (record.duration.map { String(format: " · %.1f 秒", $0) } ?? "")).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Text(asset.url.path).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
+                                if model.availability[asset.id] != .available {
+                                    Text(model.availability[asset.id]?.rawValue ?? "失联").font(.caption).foregroundStyle(.secondary)
+                                    Button("重新关联文件") { model.relink(record) }
+                                } else {
+                                    Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([asset.url]) }
+                                }
+                            }
+                        }
+                    }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else if !model.selection.isEmpty {
+                ScrollView { TagEditor(model: model, ids: model.selection).padding(16) }
+            } else {
+                Spacer(); Text("选择素材查看预览").foregroundStyle(.secondary); Spacer()
+            }
+        }.frame(width: 350).background(.background)
+            .task(id: previewKey) {
+                saveDraft(); media.clear(); loadedID = asset?.id
+                guard let asset, asset.isVideo, model.availability[asset.id] == .available else { return }
+                do {
+                    try await media.load(asset.url)
+                    try Task.checkCancellation()
+                    if let draft = model.clipDrafts[asset.id], draft.end <= media.duration, draft.end > draft.start {
+                        media.start = draft.start; media.end = draft.end; media.seek(draft.start)
+                    }
+                } catch { if !Task.isCancelled { model.status = "预览读取失败：\(error.localizedDescription)" } }
+            }
+            .onDisappear { saveDraft(); media.clear() }
+            .onChange(of: remember) { _, value in
+                if value { UserDefaults.standard.set(mode, forKey: "videotag.saveMode") }
+                else { UserDefaults.standard.removeObject(forKey: "videotag.saveMode") }
+            }
+            .onChange(of: mode) { _, value in if remember { UserDefaults.standard.set(value, forKey: "videotag.saveMode") } }
+    }
+    private func saveDraft() {
+        if let id = loadedID, media.url != nil {
+            if media.dirty { model.clipDrafts[id] = ClipDraft(start: media.start, end: media.end) }
+            else { model.clipDrafts.removeValue(forKey: id) }
+        }
+    }
+    private func save(_ asset: LibraryAsset) {
+        guard let record = model.record(asset.id) else { return }
+        UserDefaults.standard.set(remember, forKey: "videotag.rememberSaveMode")
+        if remember { UserDefaults.standard.set(mode, forKey: "videotag.saveMode") } else { UserDefaults.standard.removeObject(forKey: "videotag.saveMode") }
+        media.player.pause()
+        let start = media.start, end = media.end
+        saveDraft()
+        model.saveClip(record, start: start, end: end, replace: mode == "修改当前视频", started: { media.clear() }, finished: {
+            Task {
+                try? await media.load(asset.url)
+                if let draft = model.clipDrafts[asset.id], draft.end <= media.duration {
+                    media.start = draft.start; media.end = draft.end; media.seek(draft.start)
+                }
+            }
+        })
+    }
+}
+
+struct FilterPanel: View {
+    @ObservedObject var model: LibraryModel
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack { Text("筛选").font(.headline); Spacer(); Button("清空") { let text = model.query.text; model.query = LibraryQuery(); model.query.text = text } }
+            options("类型", values: ["全部", "视频", "图片"], selected: model.query.kind) { kind in
+                model.query.kind = kind; if kind == "图片" { model.query.maximumDuration = nil }
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                Text("时长上限").font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    ForEach(["不限", "30秒", "1分"], id: \.self) { label in
+                        let value: Double? = label == "不限" ? nil : label == "30秒" ? 30 : 60
+                        Button(label) { model.query.maximumDuration = value }.buttonStyle(.bordered).tint(model.query.maximumDuration == value ? VideotagPalette.accent : .gray)
+                    }
+                }.disabled(model.query.kind == "图片")
+            }
+            options("状态", values: ["全部", "可用", "离线", "失联"], selected: model.query.availability) { model.query.availability = $0 }
+            Divider()
+            Picker("标签条件", selection: $model.query.combination) { ForEach(TagCombination.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(model.tagPaths, id: \.self) { tag in
+                        TagChip(text: tag, selected: model.query.tags.contains(tag)) {
+                            if model.query.tags.contains(tag) { model.query.tags.removeAll { $0 == tag } } else { model.query.tags.append(tag) }
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxHeight: 190)
+        }.padding(18).frame(width: 300)
+    }
+    private func options(_ title: String, values: [String], selected: String, action: @escaping (String) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            HStack { ForEach(values, id: \.self) { value in Button(value) { action(value) }.buttonStyle(.bordered).tint(value == selected ? VideotagPalette.accent : .gray) } }
+        }
+    }
+}
+
+struct LibraryView: View {
+    @StateObject private var model = LibraryModel()
+    @State private var navOpen = true
+    @State private var collectOpen = false
+    @State private var filterOpen = false
+    @State private var batchOpen = false
+    @State private var createTagOpen = false
+    @State private var newTag = ""
+    var body: some View {
+        HStack(spacing: 0) {
+            if navOpen { sidebar; Divider() }
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 12) {
+                    if !navOpen { Button { navOpen = true } label: { Image(systemName: "sidebar.left") }.buttonStyle(.plain) }
+                    Text(model.section.title).font(.title3.weight(.semibold)).lineLimit(1)
+                    Text("\(model.assets.count)").foregroundStyle(.secondary)
+                    Button("收录") { collectOpen = true }.buttonStyle(.borderedProminent).disabled(model.store == nil)
+                    Spacer(minLength: 8)
+                    if !model.previewOpen { Button { model.previewOpen = true } label: { Image(systemName: "sidebar.right") }.buttonStyle(.plain).help("展开预览") }
+                }.padding(18)
+                HStack {
+                    HStack(spacing: 7) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("搜索文件名或标签", text: $model.query.text).textFieldStyle(.plain)
+                        Button { filterOpen.toggle() } label: {
+                            Image(systemName: "line.3.horizontal.decrease").overlay(alignment: .topTrailing) {
+                                if model.query.isActive { Circle().fill(VideotagPalette.accent).frame(width: 5, height: 5).offset(x: 3, y: -3) }
+                            }
+                        }.buttonStyle(.plain).help("筛选").popover(isPresented: $filterOpen) { FilterPanel(model: model) }
+                    }.padding(10).frame(maxWidth: 350).background(Color.gray.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                    Spacer(minLength: 8)
+                    Slider(value: $model.cellWidth, in: 140...230).frame(width: 90).help("缩略图大小")
+                    Button { model.reload() } label: { Image(systemName: "arrow.clockwise") }.disabled(model.loading).help("刷新")
+                }.padding(.horizontal, 18).padding(.bottom, 10)
+                HStack {
+                    Text(model.selection.isEmpty ? "\(model.assets.count) 项素材" : "已选 \(model.selection.count) 项").font(.caption).foregroundStyle(.secondary)
+                    Button("选择全部") { model.selection = Set(model.assets.map(\.id)) }.font(.caption)
+                    Spacer()
+                    if !model.selection.isEmpty {
+                        Button("编辑标签") { batchOpen = true }.popover(isPresented: $batchOpen) { ScrollView { TagEditor(model: model, ids: model.selection).padding(18) }.frame(width: 320, height: 330) }
+                        Button("取消选择") { model.selection = []; model.previewID = nil }
+                    }
+                }.padding(.horizontal, 18).padding(.vertical, 6)
+                NativeAssetGrid(model: model)
+                    .overlay {
+                        if model.assets.isEmpty {
+                            VStack(spacing: 10) {
+                                Image(systemName: "photo.on.rectangle.angled").font(.system(size: 30)).foregroundStyle(.tertiary)
+                                Text(model.records.isEmpty ? "还没有收录素材" : "没有符合条件的素材").foregroundStyle(.secondary)
+                                if model.records.isEmpty { Text("点击标题旁的「收录」，选择需要管理的图片和视频").font(.caption).foregroundStyle(.secondary) }
+                            }.allowsHitTesting(false)
+                        }
+                    }
+                Divider()
+                HStack {
+                    if model.loading || model.mediaBusy { ProgressView().controlSize(.small) }
+                    Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    Spacer()
+                }.padding(12)
+            }.frame(minWidth: 430)
+            if model.previewOpen { Divider(); LibraryPreview(model: model, asset: model.preview) }
+        }.disabled(model.mediaBusy).tint(VideotagPalette.accent).frame(minWidth: 1050, minHeight: 680).preferredColorScheme(.light)
+            .task { model.reload() }
+            .sheet(isPresented: $collectOpen) { CollectionSheet(parent: model) }
+            .alert("未能完成操作", isPresented: Binding(get: { model.error != nil && !collectOpen }, set: { if !$0 { model.error = nil } })) { Button("好") { model.error = nil } } message: { Text(model.error ?? "") }
+    }
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack { Text("Videotag").font(.headline); Spacer(); Button { navOpen = false } label: { Image(systemName: "sidebar.left") }.buttonStyle(.plain) }.padding(.bottom, 12)
+            navRow("全部素材", count: model.records.count, section: .all)
+            navRow("待打标签", count: model.records.filter { $0.tags.isEmpty }.count, section: .untagged)
+            HStack { Text("标签").font(.caption).foregroundStyle(.secondary); Spacer(); Button { createTagOpen = true } label: { Image(systemName: "plus") }.buttonStyle(.plain) }
+                .padding(.top, 18)
+                .popover(isPresented: $createTagOpen) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("新标签").font(.headline)
+                        TextField("例如 喂奶/冲奶", text: $newTag).frame(width: 220).onSubmit { model.createTag(newTag); newTag = ""; createTagOpen = false }
+                        Button("创建") { model.createTag(newTag); newTag = ""; createTagOpen = false }.disabled(newTag.isEmpty)
+                    }.padding(18)
+                }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(model.tagPaths, id: \.self) { tag in
+                        HStack(spacing: 2) {
+                            TagChip(text: tag.split(separator: "/").last.map(String.init) ?? tag, selected: model.section == .tag(tag)) { model.section = .tag(tag) }
+                            Spacer(minLength: 0)
+                            Text("\(model.count(tag: tag))").font(.caption).foregroundStyle(.secondary)
+                        }.padding(.leading, CGFloat(min(6, tag.split(separator: "/").count-1))*11)
+                            .contextMenu { Button("删除标签…") { model.deleteTag(tag) } }
+                    }
+                }
+            }
+            Menu("备份与恢复") { Button("备份标签和索引…") { model.exportBackup() }; Button("恢复标签和索引…") { model.restoreBackup() } }
+        }.padding(16).frame(width: 205).background(Color.gray.opacity(0.045))
+    }
+    private func navRow(_ name: String, count: Int, section: LibrarySection) -> some View {
+        Button { model.section = section } label: {
+            HStack { Text(name); Spacer(); Text("\(count)").font(.caption).foregroundStyle(.secondary) }
+                .padding(9).background(model.section == section ? VideotagPalette.soft : .clear, in: RoundedRectangle(cornerRadius: 7))
+        }.buttonStyle(.plain)
+    }
+}
