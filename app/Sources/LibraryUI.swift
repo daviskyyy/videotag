@@ -10,6 +10,11 @@ final class MarqueeCollectionView: NSCollectionView {
     var interactionEnabled = true
     var onSelection: ((Set<IndexPath>, Int?) -> Void)?
     private let marquee = CAShapeLayer()
+    override func selectAll(_ sender: Any?) {
+        guard interactionEnabled else { return }
+        super.selectAll(sender)
+        onSelection?(selectionIndexPaths, nil)
+    }
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(NSSize(width: newSize.width, height: max(newSize.height, enclosingScrollView?.contentSize.height ?? 0)))
     }

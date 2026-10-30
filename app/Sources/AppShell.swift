@@ -1,0 +1,135 @@
+import SwiftUI
+import AppKit
+
+// Scope commands to the active library window, never another window's model.
+struct LibraryActions {
+    var collect: () -> Void
+    var search: () -> Void
+    var toggleNavigation: () -> Void
+    var togglePreview: () -> Void
+    var refresh: () -> Void
+    var backup: () -> Void
+    var restore: () -> Void
+}
+private struct LibraryActionsKey: FocusedValueKey { typealias Value = LibraryActions }
+extension FocusedValues {
+    var libraryActions: LibraryActions? {
+        get { self[LibraryActionsKey.self] }
+        set { self[LibraryActionsKey.self] = newValue }
+    }
+}
+
+enum AppIdentity {
+    static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—" }
+    static var build: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—" }
+    static var versionLabel: String { "版本 \(version)（\(build)）" }
+    static let dataURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Videotag", isDirectory: true)
+    static func copySupportInfo() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("Videotag \(versionLabel)\n\(ProcessInfo.processInfo.operatingSystemVersionString)\nApple Silicon\n请描述操作步骤、预期结果和实际结果。", forType: .string)
+    }
+}
+
+struct AppCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+    @FocusedValue(\.libraryActions) private var actions
+    var body: some Commands {
+        CommandGroup(replacing: .appInfo) { Button("关于 Videotag") { openWindow(id: "about") } }
+        CommandGroup(replacing: .newItem) {
+            Button("收录素材…") { actions?.collect() }.keyboardShortcut("i").disabled(actions == nil)
+        }
+        CommandGroup(after: .textEditing) {
+            Button("搜索素材") { actions?.search() }.keyboardShortcut("f").disabled(actions == nil)
+        }
+        CommandMenu("素材库") {
+            Button("刷新素材状态") { actions?.refresh() }.keyboardShortcut("r").disabled(actions == nil)
+            Divider()
+            Button("备份标签和索引…") { actions?.backup() }.disabled(actions == nil)
+            Button("恢复标签和索引…") { actions?.restore() }.disabled(actions == nil)
+        }
+        CommandGroup(after: .sidebar) {
+            Button("切换左侧导航") { actions?.toggleNavigation() }.keyboardShortcut("s", modifiers: [.command, .control]).disabled(actions == nil)
+            Button("切换右侧预览") { actions?.togglePreview() }.keyboardShortcut("p", modifiers: [.command, .control]).disabled(actions == nil)
+        }
+        CommandGroup(replacing: .help) { Button("Videotag 使用帮助") { openWindow(id: "help") } }
+    }
+}
+
+struct AboutView: View {
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(nsImage: NSApplication.shared.applicationIconImage).resizable().frame(width: 100, height: 100)
+            Text("Videotag").font(.largeTitle.weight(.semibold))
+            Text(AppIdentity.versionLabel).foregroundStyle(.secondary).textSelection(.enabled)
+            Text("用标签整理本地素材，找到值得再次使用的画面。")
+                .multilineTextAlignment(.center)
+            Text("收录原文件位置 · 多级标签 · 轻量截取 · 多选拖出").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("使用帮助") { openWindow(id: "help") }
+                Button("复制反馈信息") { AppIdentity.copySupportInfo() }
+            }
+            Text("开发预览版 · 本机临时签名").font(.caption).foregroundStyle(.secondary)
+        }.padding(30).frame(width: 420).tint(VideotagPalette.accent).preferredColorScheme(.light)
+    }
+}
+
+struct AppSettingsView: View {
+    @AppStorage("videotag.rememberSaveMode") private var remember = false
+    @AppStorage("videotag.saveMode") private var mode = "保存为新视频"
+    private var defaultMode: Binding<String> {
+        Binding(get: { remember ? mode : "每次选择" }, set: { value in
+            if value == "每次选择" { remember = false; mode = "保存为新视频" }
+            else { mode = value; remember = true }
+        })
+    }
+    var body: some View {
+        Form {
+            Section("截取保存") {
+                Picker("默认保存方式", selection: defaultMode) {
+                    Text("每次选择").tag("每次选择")
+                    Text("保存为新视频").tag("保存为新视频")
+                    Text("修改当前视频").tag("修改当前视频")
+                }
+                Text(remember ? (mode == "修改当前视频" ? "成功后替换原文件，不保留裁前副本。只有点击保存按钮才会执行。" : "生成新文件并收录，继承当前标签，保留原视频。") : "每次保存前选择方式；切换素材后恢复为「保存为新视频」。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("本地数据") {
+                LabeledContent("标签与索引") { Text("保存在这台 Mac 上") }
+                Text(AppIdentity.dataURL.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                Button("在 Finder 中显示数据文件夹") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: AppIdentity.dataURL.path) }
+                Text("通过「素材库」菜单备份或恢复标签和索引。备份包含缩略图与原路径，不包含原媒体。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }.formStyle(.grouped).padding(12).frame(width: 510, height: 350)
+            .tint(VideotagPalette.accent).preferredColorScheme(.light)
+    }
+}
+
+struct AppHelpView: View {
+    @State private var copied = false
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("Videotag 使用帮助").font(.title2.weight(.semibold))
+                Text("收录 → 打标签 → 搜索 → 截取或拖出").font(.headline)
+                Text("收录只记录原文件位置。标签可写成「喂奶/冲奶」，父标签包含子标签；按 ⌘ 或 ⇧ 多选素材后可批量编辑标签。选中卡片拖出即可交付原文件。")
+                Text("视频截取").font(.headline)
+                Text("拖动预览下方轨道的两端，再点击明确标注方式的保存按钮。另存生成新条目并继承标签；修改当前视频会在验证成功后替换原文件，不保留裁前副本。退出应用不保留未保存的截取范围。")
+                Text("数据和备份").font(.headline)
+                Text("标签与索引独立保存。使用「素材库 → 备份标签和索引」创建备份，原媒体需另行备份。失联文件可在预览中重新关联。")
+                Text("常用快捷键").font(.headline)
+                ForEach(["⌘I　收录素材", "⌘F　搜索素材", "⌘R　刷新素材状态", "⌃⌘S　切换左侧导航", "⌃⌘P　切换右侧预览", "⌘A　全选当前输入文字或网格素材", "⌘,　设置"], id: \.self) { Text($0) }
+                Divider()
+                Text("问题反馈").font(.headline)
+                Text("复制版本与系统信息，再补充操作步骤和遇到的问题。反馈信息不包含素材路径、标签或数据库。")
+                HStack {
+                    Button(copied ? "已复制反馈信息" : "复制反馈信息") { AppIdentity.copySupportInfo(); copied = true }
+                    Link("GitHub 问题反馈", destination: URL(string: "https://github.com/daviskyyy/videotag/issues")!)
+                }
+                Text("仓库为私有，GitHub 入口需要有访问权限的账号。也可以将反馈信息直接发给开发协作对话。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.padding(26).frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(width: 580, height: 630).tint(VideotagPalette.accent).preferredColorScheme(.light)
+    }
+}

@@ -36,3 +36,21 @@
 *.log
 .env
 .env.*
+
+# Owned product identity assets only; keep other media excluded.
+!/app/Resources/
+/app/Resources/*
+!/app/Resources/AppIcon.png
+!/app/Resources/IconDirections/
+/app/Resources/IconDirections/*
+!/app/Resources/IconDirections/A.svg
+!/app/Resources/IconDirections/B.svg
+!/app/Resources/IconDirections/C.svg
+!/app/Resources/IconDirections/D.svg
+!/app/Resources/IconDirections/E.svg
+!/app/Resources/IconDirections/F.svg
+!/app/Resources/IconDirections/comparison.png
+!/app/Resources/IconDirections/README.md
+!/app/Tools/
+/app/Tools/*
+!/app/Tools/build-icon.sh

@@ -144,7 +144,8 @@ struct LibraryPreview: View {
     let asset: LibraryAsset?
     @StateObject private var media = ClipModel()
     @State private var loadedID: String?
-    @State private var mode = UserDefaults.standard.string(forKey: "videotag.saveMode") ?? "保存为新视频"
+    @State private var mode = "保存为新视频"
+    @AppStorage("videotag.saveMode") private var preferredMode = "保存为新视频"
     @AppStorage("videotag.rememberSaveMode") private var remember = false
     private var previewKey: String {
         guard let asset else { return "empty" }
@@ -174,10 +175,12 @@ struct LibraryPreview: View {
                         HStack {
                             if media.dirty, media.url != nil {
                                 Menu {
-                                    Button("保存为新视频") { mode = "保存为新视频" }
-                                    Button("修改当前视频") { mode = "修改当前视频" }
+                                    Button("保存为新视频") { chooseMode("保存为新视频") }
+                                    Button("修改当前视频") { chooseMode("修改当前视频") }
                                     Divider()
-                                    Toggle("记住选择", isOn: $remember)
+                                    Toggle("记住选择", isOn: Binding(get: { remember }, set: { value in
+                                        if value { preferredMode = mode }; remember = value
+                                    }))
                                 } label: { Text("方式") }
                                 Button(mode) { save(asset) }.buttonStyle(.borderedProminent)
                             }
@@ -216,6 +219,7 @@ struct LibraryPreview: View {
         }.frame(width: 350).background(.background)
             .task(id: previewKey) {
                 saveDraft(); media.clear(); loadedID = asset?.id
+                mode = remember && preferredMode == "修改当前视频" ? "修改当前视频" : "保存为新视频"
                 guard let asset, asset.isVideo, model.availability[asset.id] == .available else { return }
                 do {
                     try await media.load(asset.url)
@@ -227,10 +231,16 @@ struct LibraryPreview: View {
             }
             .onDisappear { saveDraft(); media.clear() }
             .onChange(of: remember) { _, value in
-                if value { UserDefaults.standard.set(mode, forKey: "videotag.saveMode") }
-                else { UserDefaults.standard.removeObject(forKey: "videotag.saveMode") }
+                mode = value && preferredMode == "修改当前视频" ? "修改当前视频" : "保存为新视频"
             }
-            .onChange(of: mode) { _, value in if remember { UserDefaults.standard.set(value, forKey: "videotag.saveMode") } }
+            .onChange(of: preferredMode) { _, value in
+                mode = remember && value == "修改当前视频" ? "修改当前视频" : "保存为新视频"
+            }
+
+    }
+    private func chooseMode(_ value: String) {
+        mode = value
+        if remember { preferredMode = value }
     }
     private func saveDraft() {
         if let id = loadedID, media.url != nil {
@@ -240,8 +250,7 @@ struct LibraryPreview: View {
     }
     private func save(_ asset: LibraryAsset) {
         guard let record = model.record(asset.id) else { return }
-        UserDefaults.standard.set(remember, forKey: "videotag.rememberSaveMode")
-        if remember { UserDefaults.standard.set(mode, forKey: "videotag.saveMode") } else { UserDefaults.standard.removeObject(forKey: "videotag.saveMode") }
+        if remember { preferredMode = mode }
         media.player.pause()
         let start = media.start, end = media.end
         saveDraft()
@@ -303,6 +312,7 @@ struct LibraryView: View {
     @State private var batchOpen = false
     @State private var createTagOpen = false
     @State private var newTag = ""
+    @FocusState private var searchFocused: Bool
     var body: some View {
         HStack(spacing: 0) {
             if navOpen { sidebar; Divider() }
@@ -318,7 +328,7 @@ struct LibraryView: View {
                 HStack {
                     HStack(spacing: 7) {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("搜索文件名或标签", text: $model.query.text).textFieldStyle(.plain)
+                        TextField("搜索文件名或标签", text: $model.query.text).textFieldStyle(.plain).focused($searchFocused)
                         Button { filterOpen.toggle() } label: {
                             Image(systemName: "line.3.horizontal.decrease").overlay(alignment: .topTrailing) {
                                 if model.query.isActive { Circle().fill(VideotagPalette.accent).frame(width: 5, height: 5).offset(x: 3, y: -3) }
@@ -357,6 +367,15 @@ struct LibraryView: View {
             }.frame(minWidth: 430)
             if model.previewOpen { Divider(); LibraryPreview(model: model, asset: model.preview) }
         }.disabled(model.mediaBusy).tint(VideotagPalette.accent).frame(minWidth: 1050, minHeight: 680).preferredColorScheme(.light)
+            .focusedSceneValue(\.libraryActions, (model.mediaBusy || collectOpen) ? nil : LibraryActions(
+                collect: { guard model.store != nil else { return }; collectOpen = true },
+                search: { searchFocused = true },
+                toggleNavigation: { navOpen.toggle() },
+                togglePreview: { model.previewOpen.toggle() },
+                refresh: { if !model.loading { model.reload() } },
+                backup: { model.exportBackup() },
+                restore: { model.restoreBackup() }
+            ))
             .task { model.reload() }
             .sheet(isPresented: $collectOpen) { CollectionSheet(parent: model) }
             .alert("未能完成操作", isPresented: Binding(get: { model.error != nil && !collectOpen }, set: { if !$0 { model.error = nil } })) { Button("好") { model.error = nil } } message: { Text(model.error ?? "") }
