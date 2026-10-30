@@ -76,6 +76,17 @@ final class LibraryModel: ObservableObject {
         discoveryPreviews.removeAll()
     }
     var preview: LibraryAsset? { assets.first { $0.id == previewID } }
+    var selectAllState: NSControl.StateValue {
+        let visible = Set(assets.map(\.id))
+        let count = selection.intersection(visible).count
+        if count == 0 { return .off }
+        return count == visible.count ? .on : .mixed
+    }
+    func setAllSelected(_ value: Bool) {
+        selection = value ? Set(assets.map(\.id)) : []
+        if !value { previewID = nil }
+        else if !selection.isEmpty { previewOpen = true }
+    }
     var selectedRecords: [MediaRecord] { records.filter { selection.contains($0.id) } }
     var selectedTags: [String] { Array(Set(selectedRecords.flatMap(\.tags))).sorted() }
 

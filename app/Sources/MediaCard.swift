@@ -14,6 +14,51 @@ enum PlaybackFocus {
     }
 }
 
+// Draw the control directly so AppKit image-cell padding cannot clip the glyph.
+final class PlayOverlayButton: NSButton {
+    var playing = false { didSet { needsDisplay = true } }
+    override init(frame frameRect: NSRect) { super.init(frame: frameRect); isBordered = false; wantsLayer = true }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.black.withAlphaComponent(isHighlighted ? 0.5 : 0.32).setFill()
+        NSBezierPath(ovalIn: bounds.insetBy(dx: 1, dy: 1)).fill()
+        NSColor.white.setFill()
+        if playing {
+            NSRect(x: bounds.midX-7, y: bounds.midY-8, width: 5, height: 16).fill()
+            NSRect(x: bounds.midX+2, y: bounds.midY-8, width: 5, height: 16).fill()
+        } else {
+            let triangle = NSBezierPath()
+            triangle.move(to: NSPoint(x: bounds.midX-5, y: bounds.midY-9))
+            triangle.line(to: NSPoint(x: bounds.midX+9, y: bounds.midY))
+            triangle.line(to: NSPoint(x: bounds.midX-5, y: bounds.midY+9))
+            triangle.close(); triangle.fill()
+        }
+    }
+}
+
+final class CardMediaSurface: NSView {
+    let poster = NSImageView()
+    let video = PlayerSurface()
+    private let content = NSView()
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect); wantsLayer = true
+        content.wantsLayer = true; content.layer?.cornerRadius = 6; content.layer?.masksToBounds = true
+        poster.imageScaling = .scaleProportionallyUpOrDown
+        addSubview(content)
+        content.addSubview(poster)
+        content.addSubview(video, positioned: .above, relativeTo: poster)
+        video.isHidden = true
+        layer?.shadowColor = NSColor.black.cgColor; layer?.shadowOpacity = 0.18
+        layer?.shadowRadius = 4; layer?.shadowOffset = NSSize(width: 0, height: -1)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func layout() {
+        super.layout(); content.frame = bounds; poster.frame = content.bounds; video.frame = content.bounds
+        layer?.shadowPath = CGPath(roundedRect: bounds, cornerWidth: 6, cornerHeight: 6, transform: nil)
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 final class HoverTagButton: NSButton {
     private var tracking: NSTrackingArea?
     private var hovered = false
@@ -23,7 +68,7 @@ final class HoverTagButton: NSButton {
         self.title = title; perform = action; target = self; self.action = #selector(activate)
         isBordered = false; font = .systemFont(ofSize: 12); alignment = .left
         cell?.lineBreakMode = .byTruncatingTail
-        wantsLayer = true; layer?.cornerRadius = 4
+        wantsLayer = true; layer?.cornerRadius = 11.5
         updateAppearance()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -37,16 +82,16 @@ final class HoverTagButton: NSButton {
     override func mouseEntered(with event: NSEvent) { hovered = true; updateAppearance() }
     override func mouseExited(with event: NSEvent) { hovered = false; updateAppearance() }
     private func updateAppearance() {
-        contentTintColor = hovered ? .white : sage
-        layer?.backgroundColor = (hovered ? sage : sage.withAlphaComponent(0.08)).cgColor
+        contentTintColor = hovered ? sage : .secondaryLabelColor
+        layer?.backgroundColor = (hovered ? sage.withAlphaComponent(0.13) : NSColor.clear).cgColor
     }
 }
 
 final class MediaCardView: NSView {
     override var isFlipped: Bool { true }
     private let filename = NSTextField(labelWithString: "")
-    private let facts = NSTextField(labelWithString: "")
-    private let play = NSButton()
+    let mediaSurface = CardMediaSurface()
+    let play = PlayOverlayButton()
     private var tagButtons: [HoverTagButton] = []
     private var tracking: NSTrackingArea?
     private var hovered = false
@@ -54,8 +99,9 @@ final class MediaCardView: NSView {
     private weak var model: LibraryModel?
     private var picture: NSImage?
     private var placeholder = false
-    private var player: AVPlayer?
-    private var playerLayer: AVPlayerLayer?
+    private(set) var player: AVPlayer?
+    private var readyObservation: NSKeyValueObservation?
+    private var statusObservation: NSKeyValueObservation?
     private var ended: NSObjectProtocol?
     private let playbackID = UUID()
     private(set) var imageRect = NSRect.zero
@@ -64,18 +110,14 @@ final class MediaCardView: NSView {
     var selected = false { didSet { needsDisplay = true } }
 
     override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+        super.init(frame: frameRect); wantsLayer = true
         filename.font = .systemFont(ofSize: 12, weight: .medium); filename.lineBreakMode = .byTruncatingMiddle
-        facts.font = .systemFont(ofSize: 11); facts.textColor = .secondaryLabelColor; facts.lineBreakMode = .byTruncatingTail
-        for label in [filename, facts] { label.isSelectable = false; addSubview(label) }
-        play.isBordered = false; play.bezelStyle = .regularSquare
-        play.target = self; play.action = #selector(togglePlayback); play.contentTintColor = .white
-        play.image = NSImage(systemSymbolName: "play.fill", accessibilityDescription: "播放视频")
-        play.imageScaling = .scaleProportionallyUpOrDown
-        play.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 23, weight: .medium)
-        play.wantsLayer = true; play.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.28).cgColor; play.layer?.cornerRadius = 19
-        addSubview(play); updatePlayButton()
-        wantsLayer = true
+        filename.isSelectable = false
+        addSubview(mediaSurface); addSubview(filename)
+        play.target = self; play.action = #selector(togglePlayback)
+        addSubview(play, positioned: .above, relativeTo: mediaSurface)
+        play.layer?.zPosition = 10
+        updatePlayButton()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     deinit { if let ended { NotificationCenter.default.removeObserver(ended) } }
@@ -85,17 +127,18 @@ final class MediaCardView: NSView {
         self.asset = asset; self.model = model
         picture = model.thumbnails[asset.id]; placeholder = picture == nil
         if placeholder { picture = NSImage(systemSymbolName: asset.isVideo ? "video" : "photo", accessibilityDescription: nil) }
-        filename.stringValue = asset.url.lastPathComponent; filename.toolTip = asset.url.lastPathComponent
-        let duration = model.durations[asset.id].map { String(format: " · %.1f 秒", $0) } ?? ""
-        facts.stringValue = model.failures.contains(asset.id) ? "预览读取失败" : (asset.isVideo ? "视频" : "图片") + duration
-        if let state = model.availability[asset.id], state != .available { facts.stringValue = state.rawValue + " · " + facts.stringValue }
-        if model.isDiscovery { facts.stringValue += " · " + asset.url.deletingLastPathComponent().lastPathComponent }
+        mediaSurface.poster.image = picture
+        mediaSurface.layer?.shadowOpacity = placeholder ? 0 : 0.18
+        filename.stringValue = asset.url.lastPathComponent
+        filename.toolTip = asset.url.lastPathComponent
         let tags = model.tags(for: asset.id)
         if displayedTags != tags {
             displayedTags = tags; laidOutTagWidth = -1
             for button in tagButtons { button.removeFromSuperview() }; tagButtons = []
         }
-        toolTip = asset.url.path; setAccessibilityLabel(asset.url.lastPathComponent)
+        toolTip = asset.url.path
+        if let state = model.availability[asset.id], state != .available { toolTip = "\(state.rawValue) · " + asset.url.path }
+        setAccessibilityLabel(asset.url.lastPathComponent)
         needsLayout = true; needsDisplay = true; updatePlayButton()
     }
     override func updateTrackingAreas() {
@@ -108,17 +151,15 @@ final class MediaCardView: NSView {
     override func mouseExited(with event: NSEvent) { hovered = false; updatePlayButton() }
     override func layout() {
         super.layout()
-        let box = NSRect(x: 9, y: 33, width: max(1, bounds.width-18), height: max(1, bounds.height-86))
+        let box = NSRect(x: 9, y: 9, width: max(1, bounds.width-18), height: max(1, bounds.height-68))
         let size = picture?.size ?? NSSize(width: 1, height: 1)
         let factor = min(box.width / max(1, size.width), box.height / max(1, size.height))
         let width = placeholder ? min(60, box.width) : size.width * factor
         let height = placeholder ? min(60, box.height) : size.height * factor
         imageRect = NSRect(x: box.midX-width/2, y: box.midY-height/2, width: width, height: height)
-        filename.frame = NSRect(x: 7, y: bounds.height-45, width: bounds.width-14, height: 18)
-        facts.frame = NSRect(x: 7, y: bounds.height-25, width: bounds.width-14, height: 15)
-        play.frame = NSRect(x: imageRect.midX-19, y: imageRect.midY-19, width: 38, height: 38)
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        playerLayer?.frame = imageRect; CATransaction.commit()
+        mediaSurface.frame = imageRect
+        filename.frame = NSRect(x: 7, y: bounds.height-51, width: bounds.width-14, height: 18)
+        play.frame = NSRect(x: imageRect.midX-21, y: imageRect.midY-21, width: 42, height: 42)
         layoutTags()
     }
     private func layoutTags() {
@@ -128,11 +169,11 @@ final class MediaCardView: NSView {
         for (index, tag) in displayedTags.enumerated() {
             let remaining = displayedTags.count-index-1
             let reserve: CGFloat = remaining > 0 ? 36 : 0
-            let natural = ("# " + tag as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12)]).width + 12
+            let natural = ("# " + tag as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12)]).width + 14
             if index > 0 && (index >= 2 || x+natural+reserve > bounds.width-7) { addMore(displayedTags.count-index, x: x); break }
             let width = min(natural, max(20, bounds.width-14-x-reserve))
             let button = HoverTagButton("# " + tag) { [weak self] in self?.model?.showTag(tag) }
-            button.toolTip = tag; button.frame = NSRect(x: x, y: 5, width: width, height: 23)
+            button.toolTip = tag; button.frame = NSRect(x: x, y: bounds.height-28, width: width, height: 23)
             addSubview(button); tagButtons.append(button); x += width+4
         }
     }
@@ -141,56 +182,78 @@ final class MediaCardView: NSView {
             guard let self, let asset = self.asset else { return }
             self.model?.selection = [asset.id]; self.model?.previewID = asset.id; self.model?.previewOpen = true
         }
-        button.frame = NSRect(x: x, y: 5, width: max(22, min(34, bounds.width-x-7)), height: 23)
+        button.frame = NSRect(x: x, y: bounds.height-28, width: max(22, min(34, bounds.width-x-7)), height: 23)
         button.toolTip = "在预览中查看全部标签"; addSubview(button); tagButtons.append(button)
     }
-    // Only explicit buttons consume clicks. The collection handles selection/dragging.
+    // The item root must stay in AppKit's hit chain. Returning nil here makes
+    // NSCollectionView lose the item under the pointer during native selection.
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard !isHidden else { return nil }
         let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
         for button in tagButtons where button.frame.contains(local) { return button }
         if !play.isHidden && play.frame.contains(local) { return play }
+        return self
+    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    private var collection: NSCollectionView? {
+        var ancestor = superview
+        while let current = ancestor {
+            if let collection = current as? NSCollectionView { return collection }
+            ancestor = current.superview
+        }
         return nil
     }
+    override func mouseDown(with event: NSEvent) { collection?.mouseDown(with: event) }
+    override func mouseDragged(with event: NSEvent) { collection?.mouseDragged(with: event) }
+    override func mouseUp(with event: NSEvent) { collection?.mouseUp(with: event) }
     func containsContent(_ point: NSPoint) -> Bool {
-        imageRect.contains(point) || filename.frame.contains(point) || facts.frame.contains(point) || tagButtons.contains { $0.frame.contains(point) }
+        imageRect.contains(point) || filename.frame.contains(point) || tagButtons.contains { $0.frame.contains(point) }
     }
     override func draw(_ dirtyRect: NSRect) {
         if selected {
             sage.withAlphaComponent(0.10).setFill(); NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
         }
-        guard let picture, !imageRect.isEmpty else { return }
-        NSGraphicsContext.saveGraphicsState()
-        if !placeholder {
-            let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.19); shadow.shadowBlurRadius = 5; shadow.shadowOffset = NSSize(width: 0, height: -1); shadow.set()
-            NSColor.white.setFill(); NSBezierPath(roundedRect: imageRect, xRadius: 6, yRadius: 6).fill()
-        }
-        NSGraphicsContext.restoreGraphicsState()
-        NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(roundedRect: imageRect, xRadius: 6, yRadius: 6).addClip()
-        picture.draw(in: imageRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-        NSGraphicsContext.restoreGraphicsState()
     }
     private func updatePlayButton() {
         play.isHidden = asset?.isVideo != true || (!hovered && player == nil)
-        play.image = NSImage(systemSymbolName: player == nil ? "play.fill" : "pause.fill", accessibilityDescription: player == nil ? "播放视频" : "暂停视频")
+        play.playing = player != nil
+        play.setAccessibilityLabel(player == nil ? "播放视频" : "暂停视频")
         play.toolTip = player == nil ? "在缩略图中播放" : "暂停播放"
     }
-    @objc private func togglePlayback() {
+    @objc func togglePlayback() {
         if player != nil { stopPlayback(); return }
         guard let asset, (try? FileDelivery.prepare([asset])) != nil else { model?.status = "文件暂不可用，请先确认文件位置或下载状态"; return }
         PlaybackFocus.claim(playbackID) { [weak self] in self?.stopPlayback() }
         let player = AVPlayer(url: asset.url); self.player = player
-        let surface = AVPlayerLayer(player: player); surface.videoGravity = .resizeAspect; surface.frame = imageRect
-        surface.cornerRadius = 6; surface.masksToBounds = true
-        layer?.insertSublayer(surface, at: 0); playerLayer = surface
+        mediaSurface.poster.isHidden = false
+        mediaSurface.video.surface.player = player
+        mediaSurface.video.isHidden = false
+        mediaSurface.layoutSubtreeIfNeeded()
+        readyObservation = mediaSurface.video.surface.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self, weak player] layer, _ in
+            let ready = layer.isReadyForDisplay
+            Task { @MainActor in
+                guard let self, let player, self.player === player else { return }
+                self.mediaSurface.poster.isHidden = ready
+            }
+        }
+        statusObservation = player.currentItem?.observe(\.status, options: [.new]) { [weak self, weak player] item, _ in
+            guard item.status == .failed else { return }
+            let message = item.error?.localizedDescription ?? "视频暂无法播放"
+            Task { @MainActor in
+                guard let self, let player, self.player === player else { return }
+                self.model?.status = message; self.stopPlayback()
+            }
+        }
         ended = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: player.currentItem, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.stopPlayback() }
         }
         player.play(); updatePlayButton()
     }
     func stopPlayback() {
-        player?.pause(); player = nil; playerLayer?.removeFromSuperlayer(); playerLayer = nil
+        readyObservation = nil; statusObservation = nil
+        player?.pause(); player = nil
+        mediaSurface.video.surface.player = nil; mediaSurface.video.isHidden = true; mediaSurface.poster.isHidden = false
         if let ended { NotificationCenter.default.removeObserver(ended); self.ended = nil }
         PlaybackFocus.release(playbackID); updatePlayButton()
     }

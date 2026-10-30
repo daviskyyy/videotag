@@ -52,6 +52,12 @@ final class MarqueeCollectionView: NSCollectionView {
         if let index = indexPathForItem(at: anchor), let item = item(at: index) as? AssetCollectionItem,
            item.card.containsContent(item.card.convert(event.locationInWindow, from: nil)) {
             super.mouseDown(with: event)
+            // Re-clicking an already selected item has no didSelect delegate event.
+            // Explicitly re-emit the clicked index so preview always opens.
+            if !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.shift), !selectionIndexPaths.contains(index) {
+                selectionIndexPaths = [index]
+            }
+            onSelection?(selectionIndexPaths, index.item)
             return
         }
         window?.makeFirstResponder(self)
@@ -125,7 +131,7 @@ struct NativeAssetGrid: NSViewRepresentable {
         collection.delegate = context.coordinator
         collection.setDraggingSourceOperationMask(.copy, forLocal: false)
         collection.setDraggingSourceOperationMask(.copy, forLocal: true)
-        collection.onSelection = { [weak coordinator = context.coordinator] paths, index in coordinator?.model.didSelect(paths, preview: index, showPreview: false) }
+        collection.onSelection = { [weak coordinator = context.coordinator] paths, index in coordinator?.model.didSelect(paths, preview: index, showPreview: index != nil) }
         scroll.documentView = collection
         context.coordinator.collection = collection
         return scroll
@@ -140,7 +146,7 @@ struct NativeAssetGrid: NSViewRepresentable {
         defer { coordinator.syncing = false }
         let ids = model.assets.map(\.id)
         if let layout = collection.collectionViewLayout as? NSCollectionViewFlowLayout {
-            let size = NSSize(width: model.cellWidth, height: model.cellWidth + 82)
+            let size = NSSize(width: model.cellWidth, height: model.cellWidth + 64)
             if layout.itemSize != size { layout.itemSize = size; layout.invalidateLayout() }
         }
         if coordinator.ids != ids { coordinator.ids = ids; collection.reloadData() }

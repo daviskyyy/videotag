@@ -191,7 +191,6 @@ struct LibraryPreview: View {
         VStack(spacing: 0) {
             HStack {
                 Text("预览").font(.headline); Spacer()
-                Button { saveDraft(); model.previewOpen = false } label: { Image(systemName: "sidebar.right") }.buttonStyle(.plain).help("收起预览")
             }.padding(16)
             if let asset {
                 VStack(spacing: 10) {
@@ -339,21 +338,29 @@ struct LibraryView: View {
     @State private var navOpen = true
     @State private var collectOpen = false
     @State private var filterOpen = false
-    @State private var batchOpen = false
     @State private var createTagOpen = false
     @State private var newTag = ""
     @FocusState private var searchFocused: Bool
     var body: some View {
-        HStack(spacing: 0) {
+        VStack(spacing: 0) {
+            HStack {
+                Button { navOpen.toggle() } label: { Image(systemName: "sidebar.left").frame(width: 28, height: 28).contentShape(Rectangle()) }
+                    .buttonStyle(.plain).help(navOpen ? "收起左侧导航" : "展开左侧导航")
+                    .accessibilityLabel(navOpen ? "收起左侧导航" : "展开左侧导航")
+                Spacer()
+                Button { model.previewOpen.toggle() } label: { Image(systemName: "sidebar.right").frame(width: 28, height: 28).contentShape(Rectangle()) }
+                    .buttonStyle(.plain).help(model.previewOpen ? "收起预览" : "展开预览")
+                    .accessibilityLabel(model.previewOpen ? "收起预览" : "展开预览")
+            }.padding(.horizontal, 16).frame(height: 42)
+            Divider()
+            HStack(spacing: 0) {
             if navOpen { sidebar; Divider() }
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 12) {
-                    if !navOpen { Button { navOpen = true } label: { Image(systemName: "sidebar.left") }.buttonStyle(.plain) }
                     Text(model.section.title).font(.title3.weight(.semibold)).lineLimit(1)
                     Text("\(model.assets.count)").foregroundStyle(.secondary)
                     Button { collectOpen = true } label: { Label("收录素材", systemImage: "plus") }.buttonStyle(.borderedProminent).disabled(model.store == nil || model.importRunning)
                     Spacer(minLength: 8)
-                    if !model.previewOpen { Button { model.previewOpen = true } label: { Image(systemName: "sidebar.right") }.buttonStyle(.plain).help("展开预览") }
                 }.padding(18)
                 HStack {
                     HStack(spacing: 7) {
@@ -370,14 +377,12 @@ struct LibraryView: View {
                     Button { model.reload() } label: { Image(systemName: "arrow.clockwise") }.disabled(model.loading).help("刷新")
                 }.padding(.horizontal, 18).padding(.bottom, 10)
                 HStack {
+                    SelectAllCheckbox(state: model.selectAllState, enabled: !model.assets.isEmpty) { model.setAllSelected($0) }.frame(width: 58, height: 20)
+                    Button("移出素材库", role: .destructive) { model.removeSelectionFromLibrary() }
+                        .buttonStyle(.plain).foregroundStyle(.red).disabled(model.selection.isEmpty)
+                        .help("保留原文件，可撤销移出")
                     Text(model.selection.isEmpty ? "\(model.assets.count) 项素材" : "已选 \(model.selection.count) 项").font(.caption).foregroundStyle(.secondary)
-                    Button("选择全部") { model.selection = Set(model.assets.map(\.id)) }.font(.caption)
                     Spacer()
-                    if !model.selection.isEmpty {
-                        Button("编辑标签") { batchOpen = true }.popover(isPresented: $batchOpen) { ScrollView { TagEditor(model: model, ids: model.selection).padding(18) }.frame(width: 320, height: 330) }
-                        Button("移出素材库") { model.removeSelectionFromLibrary() }.help("保留原文件，可撤销移出")
-                        Button("取消选择") { model.selection = []; model.previewID = nil }
-                    }
                 }.padding(.horizontal, 18).padding(.vertical, 6)
                 NativeAssetGrid(model: model)
                     .overlay {
@@ -421,6 +426,7 @@ struct LibraryView: View {
                 }.padding(12)
             }.frame(minWidth: 430)
             if model.previewOpen { Divider(); LibraryPreview(model: model, asset: model.preview) }
+            }
         }.disabled(model.mediaBusy).tint(VideotagPalette.accent).frame(minWidth: 1050, minHeight: 680).preferredColorScheme(.light)
             .focusedSceneValue(\.libraryActions, (model.mediaBusy || collectOpen) ? nil : LibraryActions(
                 canCollect: model.store != nil && !model.importRunning,
@@ -439,7 +445,6 @@ struct LibraryView: View {
     }
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack { Text("Videotag").font(.headline); Spacer(); Button { navOpen = false } label: { Image(systemName: "sidebar.left") }.buttonStyle(.plain) }.padding(.bottom, 12)
             navRow("全部素材", count: model.records.count, section: .all)
             navRow("待打标签", count: model.records.filter { $0.tags.isEmpty }.count, section: .untagged)
             HStack { Text("标签").font(.caption).foregroundStyle(.secondary); Spacer(); Button { createTagOpen = true } label: { Image(systemName: "plus") }.buttonStyle(.plain) }
@@ -466,7 +471,7 @@ struct LibraryView: View {
     private func navRow(_ name: String, count: Int, section: LibrarySection) -> some View {
         Button { model.section = section } label: {
             HStack { Text(name); Spacer(); Text("\(count)").font(.caption).foregroundStyle(.secondary) }
-                .padding(9).background(model.section == section ? VideotagPalette.soft : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .padding(9).frame(maxWidth: .infinity).background(model.section == section ? VideotagPalette.soft : .clear, in: RoundedRectangle(cornerRadius: 7)).contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
 }
@@ -484,9 +489,10 @@ struct SidebarTagRow: View {
                 Text(tag.split(separator: "/").last.map(String.init) ?? tag).lineLimit(1)
                 Spacer(minLength: 2)
                 Text("\(count)").font(.caption).foregroundStyle(.secondary)
-            }.padding(.horizontal, 8).frame(height: 36)
+            }.padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
                 .foregroundStyle(selected ? Color.primary : Color.secondary)
                 .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(selected ? 0.075 : hovered ? 0.04 : 0)))
+                .contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hovered = $0 }.help(tag)
     }
 }

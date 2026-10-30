@@ -4,6 +4,7 @@ import SwiftUI
 struct VideotagApp: App {
     var body: some Scene {
         WindowGroup("Videotag") { LibraryView() }
+            .windowStyle(.hiddenTitleBar)
             .defaultSize(width: 1260, height: 820)
             .commands { AppCommands() }
         Settings { AppSettingsView() }
