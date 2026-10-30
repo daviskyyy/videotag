@@ -12,6 +12,8 @@ final class ClipModel: ObservableObject {
     let player = AVPlayer()
     @Published var url: URL?
     @Published var duration = 1.0
+    @Published var aspectRatio: CGFloat = 16.0/9
+    private let playbackID = UUID()
     @Published var start = 0.0
     @Published var end = 1.0
     @Published var position = 0.0
@@ -31,12 +33,12 @@ final class ClipModel: ObservableObject {
         }
     }
     deinit { if let observer { player.removeTimeObserver(observer) }; frameTask?.cancel() }
-    func clear() { player.pause(); player.replaceCurrentItem(with: nil); frameTask?.cancel(); url = nil; timelineFrames = [] }
+    func clear() { PlaybackFocus.release(playbackID); isPlaying = false; player.pause(); player.replaceCurrentItem(with: nil); frameTask?.cancel(); url = nil; timelineFrames = [] }
     func load(_ file: URL) async throws {
         let info = try await MediaEngine.inspect(file)
         try Task.checkCancellation()
         clear()
-        url = file; duration = info.duration; start = 0; end = duration; position = 0
+        url = file; aspectRatio = CGFloat(info.width / max(1, info.height)); duration = info.duration; start = 0; end = duration; position = 0
         player.replaceCurrentItem(with: AVPlayerItem(url: file))
         frameStatus = "正在读取视频帧…"
         frameTask = Task { [weak self] in
@@ -65,17 +67,55 @@ final class ClipModel: ObservableObject {
     func playRange() {
         guard url != nil else { return }
         if position < start || position >= end { seek(start) }
-        player.play()
+        PlaybackFocus.claim(playbackID) { [weak self] in self?.player.pause(); self?.isPlaying = false }
+        player.play(); isPlaying = true
     }
 }
 
+final class PlayerSurface: NSView {
+    let surface = AVPlayerLayer()
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect); wantsLayer = true; layer?.backgroundColor = NSColor.clear.cgColor
+        surface.videoGravity = .resizeAspect; surface.backgroundColor = NSColor.clear.cgColor; layer?.addSublayer(surface)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func layout() { super.layout(); CATransaction.begin(); CATransaction.setDisableActions(true); surface.frame = bounds; CATransaction.commit() }
+}
 struct NativePlayer: NSViewRepresentable {
     let player: AVPlayer
-    func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView(); view.player = player; view.controlsStyle = .none; view.videoGravity = .resizeAspect
-        return view
+    func makeNSView(context: Context) -> PlayerSurface { let view = PlayerSurface(); view.surface.player = player; return view }
+    func updateNSView(_ view: PlayerSurface, context: Context) { view.surface.player = player }
+}
+
+struct PreviewSurface: View {
+    @ObservedObject var media: ClipModel
+    let image: NSImage?
+    let isVideo: Bool
+    @State private var hovered = false
+    var body: some View {
+        GeometryReader { geometry in
+            let ratio = isVideo && media.url != nil ? media.aspectRatio : (image.map { $0.size.width / max(1, $0.size.height) } ?? 16.0/9)
+            let width = min(geometry.size.width, geometry.size.height * max(0.01, ratio))
+            let height = width / max(0.01, ratio)
+            ZStack {
+                if isVideo && media.url != nil { NativePlayer(player: media.player) }
+                else if let image { Image(nsImage: image).resizable().scaledToFit() }
+                else { Color.gray.opacity(0.07); Text("暂时无法预览").foregroundStyle(.secondary) }
+                if isVideo, media.url != nil, !media.isPlaying || hovered {
+                    Button {
+                        if media.isPlaying { media.player.pause(); media.isPlaying = false } else { media.playRange() }
+                    } label: {
+                        Image(systemName: media.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 26, weight: .medium)).foregroundStyle(.white)
+                            .frame(width: 54, height: 54).background(.black.opacity(0.28), in: Circle())
+                    }.buttonStyle(.plain).help(media.isPlaying ? "暂停" : "播放选中范围")
+                }
+            }.frame(width: width, height: height).clipShape(RoundedRectangle(cornerRadius: 7))
+                .shadow(color: .black.opacity(0.16), radius: 4, y: 1)
+                .onHover { hovered = $0 }
+                .position(x: geometry.size.width/2, y: geometry.size.height/2)
+        }.frame(height: 220)
     }
-    func updateNSView(_ view: AVPlayerView, context: Context) { view.player = player }
 }
 
 struct RangeTrack: View {

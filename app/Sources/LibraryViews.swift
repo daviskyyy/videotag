@@ -248,16 +248,10 @@ struct LibraryPreview: View {
             }.padding(16)
             if let asset {
                 VStack(spacing: 10) {
-                    Group {
-                        if asset.isVideo { NativePlayer(player: media.player) }
-                        else if let image = model.thumbnails[asset.id] { Image(nsImage: image).resizable().scaledToFit() }
-                        else { Text("暂时无法预览").foregroundStyle(.white.opacity(0.7)) }
-                    }.frame(height: 220).frame(maxWidth: .infinity).background(.black).clipShape(RoundedRectangle(cornerRadius: 7))
+                    PreviewSurface(media: media, image: model.thumbnails[asset.id], isVideo: asset.isVideo)
                     if asset.isVideo {
                         RangeTrack(model: media).disabled(media.url == nil)
                         HStack {
-                            Button { if media.isPlaying { media.player.pause() } else { media.playRange() } } label: { Label(media.isPlaying ? "暂停" : "播放", systemImage: media.isPlaying ? "pause.fill" : "play.fill") }
-                                .disabled(media.url == nil)
                             Spacer()
                             Text(String(format: "%.2f 秒", media.position)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
@@ -486,11 +480,8 @@ struct LibraryView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(model.tagPaths, id: \.self) { tag in
-                        HStack(spacing: 2) {
-                            TagChip(text: tag.split(separator: "/").last.map(String.init) ?? tag, selected: model.section == .tag(tag)) { model.section = .tag(tag) }
-                            Spacer(minLength: 0)
-                            Text("\(model.count(tag: tag))").font(.caption).foregroundStyle(.secondary)
-                        }.padding(.leading, CGFloat(min(6, tag.split(separator: "/").count-1))*11)
+                        SidebarTagRow(tag: tag, count: model.count(tag: tag), selected: model.section == .tag(tag)) { model.showTag(tag) }
+                            .padding(.leading, CGFloat(min(6, tag.split(separator: "/").count-1))*11)
                             .contextMenu { Button("删除标签…") { model.deleteTag(tag) } }
                     }
                 }
@@ -503,5 +494,25 @@ struct LibraryView: View {
             HStack { Text(name); Spacer(); Text("\(count)").font(.caption).foregroundStyle(.secondary) }
                 .padding(9).background(model.section == section ? VideotagPalette.soft : .clear, in: RoundedRectangle(cornerRadius: 7))
         }.buttonStyle(.plain)
+    }
+}
+
+struct SidebarTagRow: View {
+    let tag: String
+    let count: Int
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovered = false
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: "number").font(.caption).foregroundStyle(.secondary)
+                Text(tag.split(separator: "/").last.map(String.init) ?? tag).lineLimit(1)
+                Spacer(minLength: 2)
+                Text("\(count)").font(.caption).foregroundStyle(.secondary)
+            }.padding(.horizontal, 8).frame(height: 36)
+                .foregroundStyle(selected ? Color.primary : Color.secondary)
+                .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(selected ? 0.075 : hovered ? 0.04 : 0)))
+        }.buttonStyle(.plain).onHover { hovered = $0 }.help(tag)
     }
 }

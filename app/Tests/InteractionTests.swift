@@ -21,6 +21,19 @@ struct InteractionTests {
         precondition(clip.start == 5 && clip.end == 12, "起点把手仍只修改起点")
         clip.dragHandle(left: false, fraction: 0.5)
         precondition(clip.start == 5 && clip.end == 10, "终点把手仍只修改终点")
-        print("8 项交互状态/坐标检查通过；未打开窗口、读取媒体或修改正式数据库。界面手感待用户体验。")
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let card = MediaCardView(frame: NSRect(x: 240, y: 100, width: 180, height: 262))
+        container.addSubview(card)
+        card.layoutSubtreeIfNeeded()
+        precondition(card.hitTest(NSPoint(x: 245, y: 105)) == nil, "卡片空白把事件交还网格用于框选")
+        var stopped = 0
+        let first = UUID(), second = UUID()
+        PlaybackFocus.claim(first) { stopped += 1 }
+        PlaybackFocus.claim(second) { stopped += 1 }
+        precondition(stopped == 1, "缩略图和右侧预览只保留一个播放者")
+        PlaybackFocus.release(first)
+        PlaybackFocus.claim(UUID()) { }
+        precondition(stopped == 2, "旧播放器释放不能取消新播放器的独占状态")
+        print("11 项交互状态/坐标检查通过；未打开窗口、读取媒体或修改正式数据库。界面手感待用户体验。")
     }
 }

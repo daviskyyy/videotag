@@ -33,7 +33,8 @@ final class MarqueeCollectionView: NSCollectionView {
     override func mouseDown(with event: NSEvent) {
         guard interactionEnabled else { return }
         let anchor = convert(event.locationInWindow, from: nil)
-        if indexPathForItem(at: anchor) != nil {
+        if let index = indexPathForItem(at: anchor), let item = item(at: index) as? AssetCollectionItem,
+           item.card.containsContent(item.card.convert(event.locationInWindow, from: nil)) {
             super.mouseDown(with: event)
             return
         }
@@ -64,65 +65,13 @@ final class MarqueeCollectionView: NSCollectionView {
 }
 
 final class AssetCollectionItem: NSCollectionViewItem {
-    private let picture = NSImageView()
-    private let filename = NSTextField(labelWithString: "")
-    private let facts = NSTextField(labelWithString: "")
-    override var isSelected: Bool { didSet { updateSelection() } }
-
-    override func loadView() {
-        view = NSView()
-        view.wantsLayer = true
-        view.layer?.cornerRadius = 9
-        view.layer?.borderWidth = 1
-        picture.translatesAutoresizingMaskIntoConstraints = false
-        picture.imageScaling = .scaleProportionallyUpOrDown
-        picture.wantsLayer = true
-        picture.layer?.backgroundColor = NSColor.clear.cgColor
-        picture.layer?.cornerRadius = 6
-        picture.layer?.masksToBounds = true
-        filename.font = .systemFont(ofSize: 12, weight: .medium)
-        filename.lineBreakMode = .byTruncatingMiddle
-        facts.font = .systemFont(ofSize: 11)
-        facts.textColor = .secondaryLabelColor
-        for subview in [picture, filename, facts] {
-            subview.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(subview)
-        }
-        NSLayoutConstraint.activate([
-            picture.topAnchor.constraint(equalTo: view.topAnchor, constant: 7),
-            picture.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 7),
-            picture.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -7),
-            picture.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -49),
-            filename.topAnchor.constraint(equalTo: picture.bottomAnchor, constant: 7),
-            filename.leadingAnchor.constraint(equalTo: picture.leadingAnchor),
-            filename.trailingAnchor.constraint(equalTo: picture.trailingAnchor),
-            facts.topAnchor.constraint(equalTo: filename.bottomAnchor, constant: 3),
-            facts.leadingAnchor.constraint(equalTo: picture.leadingAnchor),
-            facts.trailingAnchor.constraint(equalTo: picture.trailingAnchor)
-        ])
-        updateSelection()
-    }
-
+    var card: MediaCardView { view as! MediaCardView }
+    override var isSelected: Bool { didSet { card.selected = isSelected } }
+    override func loadView() { view = MediaCardView(frame: .zero) }
+    override func prepareForReuse() { super.prepareForReuse(); card.stopPlayback() }
     func configure(_ asset: LibraryAsset, model: LibraryModel) {
         if model.isDiscovery { model.requestDiscoveryThumbnail(asset) }
-        filename.stringValue = asset.url.lastPathComponent
-        filename.toolTip = asset.url.lastPathComponent
-        if let image = model.thumbnails[asset.id] { picture.image = image }
-        else { picture.image = NSImage(systemSymbolName: asset.isVideo ? "video" : "photo", accessibilityDescription: nil) }
-        let duration = model.durations[asset.id].map { String(format: " · %.1f 秒", $0) } ?? ""
-        facts.stringValue = model.failures.contains(asset.id) ? "预览读取失败" : (asset.isVideo ? "视频" : "图片") + duration
-        if let state = model.availability[asset.id], state != .available { facts.stringValue = state.rawValue + " · " + facts.stringValue }
-        if model.isDiscovery { facts.stringValue += " · " + asset.url.deletingLastPathComponent().lastPathComponent }
-        else if let tag = model.tags(for: asset.id).first { facts.stringValue += " · #" + tag }
-        facts.lineBreakMode = .byTruncatingTail
-        view.setAccessibilityLabel(asset.url.lastPathComponent)
-        view.toolTip = asset.url.path
-    }
-
-    private func updateSelection() {
-        view.layer?.borderColor = (isSelected ? sage : NSColor.clear).cgColor
-        view.layer?.borderWidth = isSelected ? 2 : 0
-        view.layer?.backgroundColor = (isSelected ? sage.withAlphaComponent(0.10) : NSColor.clear).cgColor
+        card.configure(asset, model: model); card.selected = isSelected
     }
 }
 
@@ -174,7 +123,7 @@ struct NativeAssetGrid: NSViewRepresentable {
         defer { coordinator.syncing = false }
         let ids = model.assets.map(\.id)
         if let layout = collection.collectionViewLayout as? NSCollectionViewFlowLayout {
-            let size = NSSize(width: model.cellWidth, height: model.cellWidth + 56)
+            let size = NSSize(width: model.cellWidth, height: model.cellWidth + 82)
             if layout.itemSize != size { layout.itemSize = size; layout.invalidateLayout() }
         }
         if coordinator.ids != ids { coordinator.ids = ids; collection.reloadData() }
@@ -200,6 +149,9 @@ struct NativeAssetGrid: NSViewRepresentable {
             let item = collectionView.makeItem(withIdentifier: NSUserInterfaceItemIdentifier("asset"), for: indexPath) as! AssetCollectionItem
             item.configure(model.assets[indexPath.item], model: model)
             return item
+        }
+        func collectionView(_ collectionView: NSCollectionView, didEndDisplaying item: NSCollectionViewItem, forRepresentedObjectAt indexPath: IndexPath) {
+            (item as? AssetCollectionItem)?.card.stopPlayback()
         }
         func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
             guard !syncing else { return }
