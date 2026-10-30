@@ -26,6 +26,7 @@ struct IndexArchive: Codable {
     let records: [MediaRecord]
     let tags: [String]
     let thumbnails: [String: Data]
+    var ignoredPaths: [String]?
 }
 
 enum TagPath {
@@ -100,14 +101,20 @@ final class LibraryStore {
         try execute("PRAGMA foreign_keys=ON")
         var version = 0
         try rows("PRAGMA user_version") { version = Int(sqlite3_column_int($0, 0)) }
-        guard version <= 1 else { throw MediaFailure.message("此素材库由较新版本创建，请更新 Videotag 后打开") }
+        guard version <= 2 else { throw MediaFailure.message("此素材库由较新版本创建，请更新 Videotag 后打开") }
         try execute("PRAGMA journal_mode=WAL")
         try transaction {
             try execute("CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,path TEXT NOT NULL UNIQUE,is_video INTEGER NOT NULL,collected_at REAL NOT NULL,duration REAL,width REAL,height REAL,source_modified REAL,source_size INTEGER,bookmark BLOB,volume_path TEXT)")
             try execute("CREATE TABLE IF NOT EXISTS tags(path TEXT PRIMARY KEY)")
             try execute("CREATE TABLE IF NOT EXISTS asset_tags(asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,tag_path TEXT NOT NULL REFERENCES tags(path) ON DELETE CASCADE,PRIMARY KEY(asset_id,tag_path))")
             try execute("CREATE INDEX IF NOT EXISTS asset_tags_tag ON asset_tags(tag_path,asset_id)")
-            try execute("PRAGMA user_version=1")
+            try execute("CREATE TABLE IF NOT EXISTS auto_import_ignored(path TEXT PRIMARY KEY,ignored_at REAL NOT NULL)")
+            try execute("CREATE TABLE IF NOT EXISTS removed_records(id TEXT PRIMARY KEY,operation_id TEXT NOT NULL,record BLOB NOT NULL,removed_at REAL NOT NULL,was_ignored INTEGER NOT NULL)")
+            try execute("CREATE INDEX IF NOT EXISTS removed_operation ON removed_records(operation_id,removed_at)")
+            try execute("CREATE TABLE IF NOT EXISTS import_batches(id TEXT PRIMARY KEY,created_at REAL NOT NULL)")
+            // Keep membership while a record is temporarily removed, so undo retains its batch.
+            try execute("CREATE TABLE IF NOT EXISTS import_batch_assets(batch_id TEXT NOT NULL REFERENCES import_batches(id) ON DELETE CASCADE,asset_id TEXT NOT NULL,PRIMARY KEY(batch_id,asset_id))")
+            try execute("PRAGMA user_version=2")
         }
     }
     deinit { sqlite3_close(db) }
@@ -192,6 +199,7 @@ final class LibraryStore {
                     try execute("INSERT INTO assets(id,path,is_video,collected_at,bookmark,volume_path) VALUES(?,?,?,?,?,?)", [.text(newID), .text(path), .int(asset.isVideo ? 1 : 0), .number(Date().timeIntervalSince1970), bookmark.map(SQLValue.data) ?? .null, volume.map(SQLValue.text) ?? .null])
                     id = newID; inserted += 1
                 }
+                try execute("DELETE FROM auto_import_ignored WHERE path=?", [.text(path)])
                 for tag in tags {
                     try ensureTag(tag)
                     try execute("INSERT OR IGNORE INTO asset_tags(asset_id,tag_path) VALUES(?,?)", [.text(id!), .text(tag)])
@@ -247,17 +255,119 @@ final class LibraryStore {
         try Data(contentsOf: temporary).write(to: thumbnailURL(id: id), options: .atomic)
     }
 
+    struct ImportResult {
+        var added = 0
+        var existing = 0
+        var ignored = 0
+        var unavailable = 0
+    }
+    func createImportBatch() throws -> String {
+        let id = UUID().uuidString
+        try execute("INSERT INTO import_batches VALUES(?,?)", [.text(id), .number(Date().timeIntervalSince1970)])
+        return id
+    }
+    func latestImportBatch() throws -> String? {
+        var result: String?
+        try rows("SELECT id FROM import_batches ORDER BY created_at DESC LIMIT 1") { result = string($0, 0) }
+        return result
+    }
+    func importBatchIDs(_ batch: String) throws -> Set<String> {
+        var result = Set<String>()
+        try rows("SELECT asset_id FROM import_batch_assets WHERE batch_id=?", [.text(batch)]) { result.insert(string($0, 0)) }
+        return result
+    }
+    func ignoredImportPaths() throws -> Set<String> {
+        var result = Set<String>()
+        try rows("SELECT path FROM auto_import_ignored") { result.insert(string($0, 0)) }
+        return result
+    }
+    func importDiscovered(_ assets: [LibraryAsset], batch: String, tags inputs: [String], respectIgnored: Bool) throws -> ImportResult {
+        let tags = try inputs.map(TagPath.normalize)
+        var result = ImportResult()
+        try transaction {
+            for asset in assets {
+                let path = asset.url.standardizedFileURL.path
+                var exists = false, ignored = false
+                try rows("SELECT id FROM assets WHERE path=?", [.text(path)]) { _ in exists = true }
+                if exists { result.existing += 1; continue }
+                if respectIgnored {
+                    try rows("SELECT path FROM auto_import_ignored WHERE path=?", [.text(path)]) { _ in ignored = true }
+                    if ignored { result.ignored += 1; continue }
+                }
+                guard (try? FileDelivery.prepare([asset])) != nil else { result.unavailable += 1; continue }
+                let id = UUID().uuidString
+                let bookmark = try? asset.url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+                let volume = try? asset.url.resourceValues(forKeys: [.volumeURLKey]).volume?.path
+                try execute("INSERT INTO assets(id,path,is_video,collected_at,bookmark,volume_path) VALUES(?,?,?,?,?,?)", [.text(id), .text(path), .int(asset.isVideo ? 1 : 0), .number(Date().timeIntervalSince1970), bookmark.map(SQLValue.data) ?? .null, volume.map(SQLValue.text) ?? .null])
+                try execute("INSERT INTO import_batch_assets VALUES(?,?)", [.text(batch), .text(id)])
+                for tag in tags { try ensureTag(tag); try execute("INSERT INTO asset_tags VALUES(?,?)", [.text(id), .text(tag)]) }
+                if !respectIgnored { try execute("DELETE FROM auto_import_ignored WHERE path=?", [.text(path)]) }
+                result.added += 1
+            }
+        }
+        return result
+    }
+    func latestRemovalOperation() throws -> String? {
+        var result: String?
+        try rows("SELECT operation_id FROM removed_records ORDER BY removed_at DESC LIMIT 1") { result = string($0, 0) }
+        return result
+    }
+    @discardableResult
+    func removeFromLibrary(ids: Set<String>, ignoreFutureScans: Bool = true) throws -> String? {
+        let records = try records().filter { ids.contains($0.id) }
+        guard !records.isEmpty else { return nil }
+        let operation = UUID().uuidString
+        try transaction {
+            for record in records {
+                let snapshot = try JSONEncoder().encode(record)
+                var wasIgnored = false
+                try rows("SELECT path FROM auto_import_ignored WHERE path=?", [.text(record.path)]) { _ in wasIgnored = true }
+                try execute("INSERT OR REPLACE INTO removed_records VALUES(?,?,?,?,?)", [.text(record.id), .text(operation), .data(snapshot), .number(Date().timeIntervalSince1970), .int(wasIgnored ? 1 : 0)])
+                if ignoreFutureScans {
+                    try execute("INSERT OR REPLACE INTO auto_import_ignored VALUES(?,?)", [.text(record.path), .number(Date().timeIntervalSince1970)])
+                }
+                try execute("DELETE FROM assets WHERE id=?", [.text(record.id)])
+            }
+        }
+        // Retain the existing thumbnail by UUID for undo, never copy or remove source media.
+        return operation
+    }
+    @discardableResult
+    func undoRemoval(_ operation: String) throws -> Int {
+        var snapshots: [(MediaRecord, Bool)] = []
+        try rows("SELECT record,was_ignored FROM removed_records WHERE operation_id=?", [.text(operation)]) { stmt in
+            guard let bytes = sqlite3_column_blob(stmt, 0) else { throw MediaFailure.message("撤销记录不可读") }
+            let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
+            snapshots.append((try JSONDecoder().decode(MediaRecord.self, from: data), sqlite3_column_int(stmt, 1) != 0))
+        }
+        try transaction {
+            for (record, wasIgnored) in snapshots {
+                var existingID: String?
+                try rows("SELECT id FROM assets WHERE path=?", [.text(record.path)]) { existingID = string($0, 0) }
+                let id = existingID ?? record.id
+                if existingID == nil { try insertRecord(record) }
+                for tag in record.tags { try ensureTag(tag); try execute("INSERT OR IGNORE INTO asset_tags VALUES(?,?)", [.text(id), .text(tag)]) }
+                if !wasIgnored { try execute("DELETE FROM auto_import_ignored WHERE path=?", [.text(record.path)]) }
+            }
+            try execute("DELETE FROM removed_records WHERE operation_id=?", [.text(operation)])
+        }
+        return snapshots.count
+    }
+    private func insertRecord(_ record: MediaRecord) throws {
+        try execute("INSERT INTO assets VALUES(?,?,?,?,?,?,?,?,?,?,?)", [.text(record.id), .text(record.path), .int(record.isVideo ? 1 : 0), .number(record.collectedAt), record.duration.map(SQLValue.number) ?? .null, record.width.map(SQLValue.number) ?? .null, record.height.map(SQLValue.number) ?? .null, record.sourceModifiedAt.map(SQLValue.number) ?? .null, record.sourceSize.map(SQLValue.int) ?? .null, record.bookmark.map(SQLValue.data) ?? .null, record.volumePath.map(SQLValue.text) ?? .null])
+    }
+
     func archiveData() throws -> Data {
         let records = try records()
         var thumbnails: [String: Data] = [:]
         for record in records { thumbnails[record.id] = try? Data(contentsOf: thumbnailURL(id: record.id)) }
-        let archive = IndexArchive(format: "VideotagIndex", version: 1, exportedAt: Date(), records: records, tags: try tags(), thumbnails: thumbnails)
+        let archive = IndexArchive(format: "VideotagIndex", version: 2, exportedAt: Date(), records: records, tags: try tags(), thumbnails: thumbnails, ignoredPaths: try ignoredImportPaths().sorted())
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return try encoder.encode(archive)
     }
     static func readArchive(_ data: Data) throws -> IndexArchive {
         let archive = try JSONDecoder().decode(IndexArchive.self, from: data)
-        guard archive.format == "VideotagIndex", archive.version == 1, archive.records.count <= 100_000 else { throw MediaFailure.message("此文件不是支持的 Videotag 索引备份") }
+        guard archive.format == "VideotagIndex", [1, 2].contains(archive.version), archive.records.count <= 100_000 else { throw MediaFailure.message("此文件不是支持的 Videotag 索引备份") }
         var ids = Set<String>(), paths = Set<String>()
         for record in archive.records {
             guard UUID(uuidString: record.id) != nil, ids.insert(record.id).inserted, record.path.hasPrefix("/"), paths.insert(record.path).inserted,
@@ -265,6 +375,7 @@ final class LibraryStore {
             for tag in record.tags { guard try TagPath.normalize(tag) == tag else { throw MediaFailure.message("备份标签格式不正确") } }
         }
         for tag in archive.tags { guard try TagPath.normalize(tag) == tag else { throw MediaFailure.message("备份标签格式不正确") } }
+        guard (archive.ignoredPaths ?? []).allSatisfy({ $0.hasPrefix("/") && !$0.contains("\0") }) else { throw MediaFailure.message("备份忽略路径无效") }
         guard archive.thumbnails.keys.allSatisfy({ ids.contains($0) }) else { throw MediaFailure.message("备份缩略图标识不正确") }
         return archive
     }
@@ -276,6 +387,10 @@ final class LibraryStore {
         try archiveData().write(to: backupDir.appendingPathComponent("before-restore-\(UUID().uuidString).videotag"), options: .atomic)
         try transaction {
             try execute("DELETE FROM asset_tags"); try execute("DELETE FROM assets"); try execute("DELETE FROM tags")
+            try execute("DELETE FROM removed_records"); try execute("DELETE FROM auto_import_ignored"); try execute("DELETE FROM import_batches")
+            for path in archive.ignoredPaths ?? [] {
+                try execute("INSERT OR IGNORE INTO auto_import_ignored VALUES(?,?)", [.text(path), .number(Date().timeIntervalSince1970)])
+            }
             for tag in archive.tags { try ensureTag(tag) }
             for record in archive.records {
                 try execute("INSERT INTO assets VALUES(?,?,?,?,?,?,?,?,?,?,?)", [.text(record.id), .text(record.path), .int(record.isVideo ? 1 : 0), .number(record.collectedAt), record.duration.map(SQLValue.number) ?? .null, record.width.map(SQLValue.number) ?? .null, record.height.map(SQLValue.number) ?? .null, record.sourceModifiedAt.map(SQLValue.number) ?? .null, record.sourceSize.map(SQLValue.int) ?? .null, record.bookmark.map(SQLValue.data) ?? .null, record.volumePath.map(SQLValue.text) ?? .null])

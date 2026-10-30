@@ -77,156 +77,103 @@ struct TagEditor: View {
 
 struct CollectionSheet: View {
     @ObservedObject var parent: LibraryModel
-    @StateObject private var discovery: DiscoveryModel
     @Environment(\.dismiss) private var dismiss
+    @State private var step = ""
+    @State private var recursive = true
     @State private var tags: [String]
-    @State private var tagInput = ""
-    @State private var source = "文件夹"
+    @State private var scopes: [DiscoveryScope]
     init(parent: LibraryModel) {
         self.parent = parent
-        _discovery = StateObject(wrappedValue: DiscoveryModel(store: parent.store))
         if case .tag(let tag) = parent.section { _tags = State(initialValue: [tag]) } else { _tags = State(initialValue: []) }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        _scopes = State(initialValue: [("影片", "Movies"), ("图片", "Pictures"), ("桌面", "Desktop"), ("下载", "Downloads")].map {
+            DiscoveryScope(url: home.appendingPathComponent($0.1), title: $0.0)
+        })
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 20) {
             HStack {
-                Label("收录素材", systemImage: "plus.circle").font(.title3.weight(.semibold)); Spacer()
-                Text("只保存索引，文件保持原名原位").font(.callout).foregroundStyle(.secondary)
-            }
-            HStack {
-                Button("选择文件…") { discovery.chooseFiles() }.disabled(discovery.scanning)
-                Picker("发现方式", selection: $source) {
-                    Text("选择文件夹").tag("文件夹")
-                    Text("扫描这台 Mac").tag("扫描")
-                }.pickerStyle(.segmented).frame(width: 300).disabled(discovery.scanning)
+                if !step.isEmpty { Button { step = "" } label: { Image(systemName: "chevron.left") }.buttonStyle(.plain) }
+                Text(step.isEmpty ? "收录素材" : step).font(.title2.weight(.semibold))
                 Spacer()
-                if discovery.scanning { Button("停止扫描") { discovery.stop() } }
-                Button("清空候选") { discovery.clear() }.disabled(discovery.scanning || discovery.allAssets.isEmpty)
             }
-            if source == "文件夹" {
-                HStack {
-                    Toggle("包含子文件夹", isOn: $discovery.includeSubfolders).toggleStyle(.checkbox)
-                    Button("选择文件夹并查找…") { discovery.chooseFolders() }.buttonStyle(.borderedProminent)
-                    Spacer()
-                    Text("支持多选文件夹").font(.caption).foregroundStyle(.secondary)
-                }.disabled(discovery.scanning)
+            if step.isEmpty {
+                entry("选择文件夹", symbol: "folder", detail: "收录指定文件夹中的图片和视频")
+                entry("扫描这台 Mac", symbol: "internaldrive", detail: "从常用位置或外接硬盘查找素材")
+            } else if step == "选择文件夹" {
+                Text("选定后直接收录到全部素材，原文件保持原名原位。").foregroundStyle(.secondary)
+                Toggle("包含子文件夹", isOn: $recursive)
+                tagContext
+                Button("选择文件夹并收录…") { chooseFolders() }.buttonStyle(.borderedProminent)
             } else {
-                HStack(alignment: .top, spacing: 12) {
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 16) {
-                            ForEach($discovery.scopes) { $scope in
-                                Toggle(scope.title, isOn: $scope.enabled).toggleStyle(.checkbox).help(scope.url.path)
-                            }
-                        }.padding(.vertical, 4)
-                    }
-                    Button("添加位置…") { discovery.addScopes() }
-                    Button("开始扫描") { discovery.start(roots: discovery.scopes.filter(\.enabled).map(\.url), recursive: true) }
-                        .buttonStyle(.borderedProminent).disabled(!discovery.scopes.contains { $0.enabled })
-                }.disabled(discovery.scanning)
-            }
-            Text("跳过系统、应用包、缓存与照片图库内部；无法读取的位置会计数提示。扫描结果需选择并确认后才收录。")
-                .font(.caption).foregroundStyle(.secondary)
-            Divider()
-            DiscoveryResults(discovery: discovery)
-            HStack {
-                Text("收录时添加标签").font(.callout)
-                TagInput(text: $tagInput, suggestions: parent.tagPaths) { addTag() }.frame(width: 220, height: 28)
-                Button("添加") { addTag() }
-                ScrollView(.horizontal) {
-                    HStack { ForEach(tags, id: \.self) { tag in TagChip(text: tag, selected: true, onRemove: { tags.removeAll { $0 == tag } }) { } } }
-                }.frame(maxWidth: .infinity, maxHeight: 32)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    if discovery.scanning { ProgressView().controlSize(.small) }
-                    Text(discovery.status).font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("取消") { discovery.stop(); dismiss() }.keyboardShortcut(.cancelAction)
-                    Button("收录 \(discovery.grid.selection.count) 项") {
-                        discovery.stop()
-                        if parent.collect(discovery.selectedAssets, tags: tags) { dismiss() }
-                    }.buttonStyle(.borderedProminent).disabled(discovery.grid.selection.isEmpty).keyboardShortcut(.defaultAction)
-                }
-                if !discovery.currentDirectory.isEmpty {
-                    Text(discovery.currentDirectory).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(discovery.currentDirectory)
-                }
-            }.frame(height: 48, alignment: .top)
-        }.padding(20).frame(width: 1000, height: 730).tint(VideotagPalette.accent)
-            .onDisappear { discovery.stop(); discovery.grid.stopDiscoveryPreviews() }
-            .alert("未能完成收录", isPresented: Binding(get: { parent.error != nil }, set: { if !$0 { parent.error = nil } })) { Button("好") { parent.error = nil } } message: { Text(parent.error ?? "") }
-    }
-    private func addTag() {
-        do { let normalized = try TagPath.normalize(tagInput); if !tags.contains(normalized) { tags.append(normalized) }; tagInput = "" }
-        catch { parent.error = error.localizedDescription }
-    }
-}
-
-struct DiscoveryResults: View {
-    @ObservedObject var discovery: DiscoveryModel
-    @ObservedObject private var grid: LibraryModel
-    init(discovery: DiscoveryModel) { self.discovery = discovery; self.grid = discovery.grid }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("候选 \(discovery.allAssets.count) 项 · 当前 \(grid.assets.count) 项 · 已选 \(grid.selection.count) 项").font(.caption).foregroundStyle(.secondary)
-                Button("全选当前结果") { grid.selection = Set(grid.assets.map(\.id)) }.font(.caption)
-                Button("取消选择") { grid.selection = [] }.font(.caption)
-                Spacer()
-            }
-            HStack {
-                TextField("搜索文件名或路径", text: $discovery.search).textFieldStyle(.roundedBorder).frame(width: 230)
-                Picker("类型", selection: $discovery.kind) {
-                    Text("全部").tag("全部"); Text("视频").tag("视频"); Text("图片").tag("图片")
-                }.labelsHidden().frame(width: 95)
-                Picker("所在文件夹", selection: $discovery.folder) {
-                    Text("全部位置").tag("")
-                    ForEach(discovery.folders, id: \.self) { path in Text(path).tag(path) }
-                }.lineLimit(1)
-            }
-            HStack(spacing: 12) {
-                NativeAssetGrid(model: grid)
-                    .overlay {
-                        if grid.assets.isEmpty {
-                            Text(discovery.scanning ? "正在查找素材…" : "选择文件、文件夹或扫描位置，候选素材会显示在这里")
-                                .foregroundStyle(.secondary).padding().allowsHitTesting(false)
+                Text("选择扫描范围，发现的素材会直接加入全部素材。").foregroundStyle(.secondary)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach($scopes) { $scope in
+                            Toggle(isOn: $scope.enabled) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(scope.title)
+                                    Text(scope.url.path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                }
+                            }.toggleStyle(.checkbox)
                         }
-                    }
-                if let asset = grid.preview {
-                    DiscoveryPreview(asset: asset).frame(width: 210)
+                    }.padding(2)
+                }.frame(height: 160)
+                HStack {
+                    Button("添加位置…") { addScopes() }
+                    Spacer()
+                    Button("开始扫描并收录") {
+                        parent.startImport(roots: scopes.filter(\.enabled).map(\.url), recursive: true, tags: tags, respectIgnored: true)
+                        dismiss()
+                    }.buttonStyle(.borderedProminent).disabled(!scopes.contains { $0.enabled })
                 }
-            }.frame(maxHeight: .infinity)
-        }.frame(maxHeight: .infinity)
+                tagContext
+            }
+            Text("仅保存索引，不移动或复制原文件。跳过系统、应用包、缓存与照片图库内部。可在主界面停止，或撤销本次新增。").font(.caption).foregroundStyle(.secondary)
+            HStack { Spacer(); Button("取消") { dismiss() }.keyboardShortcut(.cancelAction) }
+        }.padding(26).frame(width: 510).tint(VideotagPalette.accent)
+    }
+    private var tagContext: some View {
+        Group {
+            if !tags.isEmpty {
+                HStack {
+                    Text("新增素材添加标签").font(.caption).foregroundStyle(.secondary)
+                    ForEach(tags, id: \.self) { tag in
+                        TagChip(text: tag, onRemove: { tags.removeAll { $0 == tag } }) { }
+                    }
+                }
+            }
+        }
+    }
+    private func entry(_ title: String, symbol: String, detail: String) -> some View {
+        Button { step = title } label: {
+            HStack(spacing: 16) {
+                Image(systemName: symbol).font(.system(size: 28)).frame(width: 40)
+                VStack(alignment: .leading, spacing: 5) { Text(title).font(.headline); Text(detail).font(.callout).foregroundStyle(.secondary) }
+                Spacer(); Image(systemName: "chevron.right").foregroundStyle(.secondary)
+            }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(Color.gray.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+        }.buttonStyle(.plain)
+    }
+    private func panel(_ title: String) -> NSOpenPanel {
+        let panel = NSOpenPanel(); panel.title = title
+        panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = true
+        return panel
+    }
+    private func chooseFolders() {
+        let chooser = panel("选择文件夹并收录")
+        guard chooser.runModal() == .OK else { return }
+        parent.startImport(roots: chooser.urls, recursive: recursive, tags: tags, respectIgnored: false)
+        dismiss()
+    }
+    private func addScopes() {
+        let chooser = panel("添加扫描位置")
+        guard chooser.runModal() == .OK else { return }
+        for url in chooser.urls where !scopes.contains(where: { $0.id == url.standardizedFileURL.path }) {
+            scopes.append(DiscoveryScope(url: url, title: url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent))
+        }
     }
 }
 
-struct DiscoveryPreview: View {
-    let asset: LibraryAsset
-    @State private var player: AVPlayer?
-    @State private var image: NSImage?
-    @State private var unavailable = false
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Group {
-                if let player { VideoPlayer(player: player) }
-                else if let image { Image(nsImage: image).resizable().scaledToFit() }
-                else { Text(unavailable ? "文件暂不可用，请先在 Finder 确认已下载" : "正在读取预览…").font(.caption).foregroundStyle(.secondary).padding() }
-            }.frame(height: 230)
-            Text(asset.url.lastPathComponent).font(.callout).lineLimit(2)
-            Text(asset.url.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary).lineLimit(3).textSelection(.enabled).help(asset.url.path)
-            Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([asset.url]) }
-            Spacer()
-        }
-        .task(id: asset.id) {
-            player?.pause(); player = nil; image = nil; unavailable = false
-            guard (try? FileDelivery.prepare([asset])) != nil else { unavailable = true; return }
-            if asset.isVideo { player = AVPlayer(url: asset.url) }
-            else if let result = try? await MediaCatalog.thumbnail(asset) {
-                guard !Task.isCancelled else { return }; image = NSImage(cgImage: result.0, size: .zero)
-            } else { unavailable = true }
-        }
-        .onDisappear { player?.pause(); player = nil }
-    }
-}
 
 struct LibraryPreview: View {
     @ObservedObject var model: LibraryModel
@@ -404,7 +351,7 @@ struct LibraryView: View {
                     if !navOpen { Button { navOpen = true } label: { Image(systemName: "sidebar.left") }.buttonStyle(.plain) }
                     Text(model.section.title).font(.title3.weight(.semibold)).lineLimit(1)
                     Text("\(model.assets.count)").foregroundStyle(.secondary)
-                    Button { collectOpen = true } label: { Label("收录素材", systemImage: "plus") }.buttonStyle(.borderedProminent).disabled(model.store == nil)
+                    Button { collectOpen = true } label: { Label("收录素材", systemImage: "plus") }.buttonStyle(.borderedProminent).disabled(model.store == nil || model.importRunning)
                     Spacer(minLength: 8)
                     if !model.previewOpen { Button { model.previewOpen = true } label: { Image(systemName: "sidebar.right") }.buttonStyle(.plain).help("展开预览") }
                 }.padding(18)
@@ -428,6 +375,7 @@ struct LibraryView: View {
                     Spacer()
                     if !model.selection.isEmpty {
                         Button("编辑标签") { batchOpen = true }.popover(isPresented: $batchOpen) { ScrollView { TagEditor(model: model, ids: model.selection).padding(18) }.frame(width: 320, height: 330) }
+                        Button("移出素材库") { model.removeSelectionFromLibrary() }.help("保留原文件，可撤销移出")
                         Button("取消选择") { model.selection = []; model.previewID = nil }
                     }
                 }.padding(.horizontal, 18).padding(.vertical, 6)
@@ -442,6 +390,30 @@ struct LibraryView: View {
                         }
                     }
                 Divider()
+                if !model.importStatus.isEmpty || model.canUndoRemoval || model.latestBatchID != nil {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !model.importStatus.isEmpty {
+                            HStack {
+                                if model.importRunning { ProgressView().controlSize(.small) }
+                                Text(model.importStatus).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                Spacer()
+                                if model.importRunning { Button("停止") { model.stopImport() } }
+                            }
+                        }
+                        HStack {
+                            if model.latestBatchID != nil {
+                                Button("查看本次新增") { model.showLatestImport() }
+                                Button("撤销本次新增") { model.undoLatestImport() }
+                            }
+                            if model.canUndoRemoval { Button("撤销移出") { model.undoRemoval() } }
+                            Spacer()
+                        }.font(.caption)
+                        if model.importRunning, !model.importDirectory.isEmpty {
+                            Text(model.importDirectory).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(model.importDirectory)
+                        }
+                    }.padding(.horizontal, 12).padding(.vertical, 8)
+                    Divider()
+                }
                 HStack {
                     if model.loading || model.mediaBusy { ProgressView().controlSize(.small) }
                     Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -451,7 +423,9 @@ struct LibraryView: View {
             if model.previewOpen { Divider(); LibraryPreview(model: model, asset: model.preview) }
         }.disabled(model.mediaBusy).tint(VideotagPalette.accent).frame(minWidth: 1050, minHeight: 680).preferredColorScheme(.light)
             .focusedSceneValue(\.libraryActions, (model.mediaBusy || collectOpen) ? nil : LibraryActions(
-                collect: { guard model.store != nil else { return }; collectOpen = true },
+                canCollect: model.store != nil && !model.importRunning,
+                collect: { guard model.store != nil, !model.importRunning else { return }; collectOpen = true },
+                collectFiles: { model.chooseAndCollectFiles() },
                 search: { searchFocused = true },
                 toggleNavigation: { navOpen.toggle() },
                 togglePreview: { model.previewOpen.toggle() },

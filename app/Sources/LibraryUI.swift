@@ -20,7 +20,23 @@ final class SelectionOverlay: NSView {
 final class MarqueeCollectionView: NSCollectionView {
     var interactionEnabled = true
     var onSelection: ((Set<IndexPath>, Int?) -> Void)?
+    var onRemove: (() -> Void)?
     let marquee = SelectionOverlay()
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard interactionEnabled, onRemove != nil else { return nil }
+        if let path = indexPathForItem(at: convert(event.locationInWindow, from: nil)), !selectionIndexPaths.contains(path) {
+            selectionIndexPaths = [path]; onSelection?([path], nil)
+        }
+        guard !selectionIndexPaths.isEmpty else { return nil }
+        let menu = NSMenu()
+        let item = NSMenuItem(title: "移出素材库（保留原文件）", action: #selector(removeSelection), keyEquivalent: "")
+        item.target = self; menu.addItem(item); return menu
+    }
+    @objc private func removeSelection() { onRemove?() }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 51, event.modifierFlags.contains(.command), onRemove != nil { onRemove?(); return }
+        super.keyDown(with: event)
+    }
     override func selectAll(_ sender: Any?) {
         guard interactionEnabled else { return }
         super.selectAll(sender)
@@ -70,7 +86,7 @@ final class AssetCollectionItem: NSCollectionViewItem {
     override func loadView() { view = MediaCardView(frame: .zero) }
     override func prepareForReuse() { super.prepareForReuse(); card.stopPlayback() }
     func configure(_ asset: LibraryAsset, model: LibraryModel) {
-        if model.isDiscovery { model.requestDiscoveryThumbnail(asset) }
+        if model.isDiscovery || model.importRunning { model.requestDiscoveryThumbnail(asset) }
         card.configure(asset, model: model); card.selected = isSelected
     }
 }
@@ -119,6 +135,7 @@ struct NativeAssetGrid: NSViewRepresentable {
         coordinator.model = model
         guard let collection = coordinator.collection else { return }
         collection.interactionEnabled = !model.mediaBusy
+        collection.onRemove = model.isDiscovery ? nil : { [weak model] in model?.removeSelectionFromLibrary() }
         coordinator.syncing = true
         defer { coordinator.syncing = false }
         let ids = model.assets.map(\.id)

@@ -21,8 +21,8 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.videotag.app</string>
 <key>CFBundleName</key><string>Videotag</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.2</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>0.1.3</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 <key>CFBundleLocalizations</key><array><string>zh_CN</string></array>
@@ -33,9 +33,24 @@ PLIST
 xattr -cr "$bundle"
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
-ditto --norsrc "$bundle" Videotag.app
-# Finder can attach this to an existing app folder in a cloud-managed checkout.
-xattr -d com.apple.FinderInfo Videotag.app 2>/dev/null || true
-codesign --verify --strict Videotag.app
-# Leave only the product bundle in the project; cleanup this generated staging area.
-/usr/bin/python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1])' "$bundle"
+# Keep signed output outside cloud-managed Documents. The project shortcut
+# remains app/Videotag.app, while installation consumes this verified bundle.
+output="$HOME/Library/Caches/Videotag/Build/Videotag.app"
+mkdir -p "${output:h}"
+/usr/bin/python3 - "$bundle" "$output" "$PWD/Videotag.app" <<'PYCODE'
+import os,sys,shutil,uuid
+from pathlib import Path
+source,output,shortcut=map(Path,sys.argv[1:])
+previous=output.with_name(".previous-"+uuid.uuid4().hex+".app")
+if output.exists(): os.rename(output,previous)
+try: os.rename(source,output)
+except BaseException:
+    if previous.exists(): os.rename(previous,output)
+    raise
+if shortcut.is_symlink(): shortcut.unlink()
+elif shortcut.exists(): shutil.rmtree(shortcut)  # generated build product only
+shortcut.symlink_to(output, target_is_directory=True)
+if previous.exists(): shutil.rmtree(previous)
+PYCODE
+codesign --verify --strict "$output"
+print "Built: $output"

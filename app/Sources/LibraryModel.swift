@@ -2,9 +2,9 @@ import SwiftUI
 import AppKit
 
 enum LibrarySection: Equatable {
-    case all, untagged, tag(String)
+    case all, untagged, tag(String), batch(String)
     var title: String {
-        switch self { case .all: return "全部素材"; case .untagged: return "待打标签"; case .tag(let tag): return tag }
+        switch self { case .all: return "全部素材"; case .untagged: return "待打标签"; case .tag(let tag): return tag; case .batch: return "本次新增" }
     }
 }
 struct ClipDraft { var start: Double; var end: Double }
@@ -25,6 +25,18 @@ final class LibraryModel: ObservableObject {
     @Published var loading = false
     @Published var mediaBusy = false
     @Published var status = ""
+    @Published var importRunning = false
+    @Published var importStatus = ""
+    @Published var importDirectory = ""
+    @Published var importAdded = 0
+    var importExisting = 0
+    var importIgnored = 0
+    var importUnavailable = 0
+    var importInaccessible = 0
+    var importTask: Task<Void, Never>?
+    var importGeneration = UUID()
+    @Published var latestBatchID: String?
+    @Published var canUndoRemoval = false
     @Published var error: String?
     @Published var section: LibrarySection = .all { didSet { applyFilters() } }
     @Published var query = LibraryQuery() { didSet { applyFilters() } }
@@ -36,7 +48,7 @@ final class LibraryModel: ObservableObject {
     private var discoveryPreviewGeneration = UUID()
     private var discoveryPreviews: [String: Task<Void, Never>] = [:]
     func requestDiscoveryThumbnail(_ asset: LibraryAsset) {
-        guard isDiscovery, discoveryPreviews.count < 6, thumbnails[asset.id] == nil, !failures.contains(asset.id), discoveryPreviews[asset.id] == nil else { return }
+        guard (isDiscovery || importRunning), discoveryPreviews.count < 6, thumbnails[asset.id] == nil, !failures.contains(asset.id), discoveryPreviews[asset.id] == nil else { return }
         let token = discoveryPreviewGeneration
         discoveryPreviews[asset.id] = Task { [weak self] in
             defer { if self?.discoveryPreviewGeneration == token { self?.discoveryPreviews.removeValue(forKey: asset.id) } }
@@ -49,6 +61,9 @@ final class LibraryModel: ObservableObject {
                     for key in Array(self.thumbnails.keys).prefix(100) {
                         self.thumbnails.removeValue(forKey: key); self.durations.removeValue(forKey: key)
                     }
+                }
+                if !self.isDiscovery, let store = self.store {
+                    try store.cacheThumbnail(image, id: asset.id)
                 }
                 self.thumbnails[asset.id] = NSImage(cgImage: image, size: .zero)
                 self.durations[asset.id] = duration
@@ -70,12 +85,19 @@ final class LibraryModel: ObservableObject {
         catch { self.store = nil; self.error = error.localizedDescription; status = error.localizedDescription }
     }
 
+    deinit {
+        task?.cancel(); importTask?.cancel()
+        for work in discoveryPreviews.values { work.cancel() }
+    }
     func applyFilters() {
         guard !isDiscovery else { return }
+        let batchIDs: Set<String>
+        if case .batch(let id) = section { batchIDs = (try? store?.importBatchIDs(id)) ?? [] } else { batchIDs = [] }
         assets = records.filter { record in
             switch section {
             case .untagged: if !record.tags.isEmpty { return false }
             case .tag(let path): if !record.tags.contains(where: { TagPath.includes(path, $0) }) { return false }
+            case .batch: if !batchIDs.contains(record.id) { return false }
             case .all: break
             }
             return query.matches(record, availability: availability[record.id] ?? .missing)
@@ -90,11 +112,21 @@ final class LibraryModel: ObservableObject {
     }
     func tags(for id: String) -> [String] { record(id)?.tags ?? [] }
     func count(tag: String) -> Int { records.filter { record in record.tags.contains { TagPath.includes(tag, $0) } }.count }
-    func reloadRecords() throws {
+    func reloadRecords(refreshAvailability: Bool = true) throws {
         guard let store else { return }
         records = try store.records()
+        latestBatchID = try store.latestImportBatch()
+        canUndoRemoval = try store.latestRemovalOperation() != nil
         tagPaths = try store.tags()
-        availability = Dictionary(uniqueKeysWithValues: records.map { ($0.id, FileAvailability.of($0)) })
+        if refreshAvailability {
+            availability = Dictionary(uniqueKeysWithValues: records.map { ($0.id, FileAvailability.of($0)) })
+        } else {
+            // Scan batches only check new entries, keeping the UI from re-reading
+            // every previously collected file on every progress update.
+            let ids = Set(records.map(\.id))
+            availability = availability.filter { ids.contains($0.key) }
+            for record in records where availability[record.id] == nil { availability[record.id] = FileAvailability.of(record) }
+        }
         durations = Dictionary(uniqueKeysWithValues: records.compactMap { r in r.duration.map { (r.id, $0) } })
         applyFilters()
     }
@@ -201,6 +233,7 @@ final class LibraryModel: ObservableObject {
         catch { self.error = error.localizedDescription }
     }
     func restoreBackup() {
+        guard !importRunning else { error = "请先停止扫描，再恢复索引备份。"; return }
         let panel = NSOpenPanel()
         panel.title = "恢复标签和索引"
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -212,6 +245,7 @@ final class LibraryModel: ObservableObject {
             alert.informativeText = "将替换当前 \(records.count) 项的标签和索引。当前索引会先自动备份，磁盘原文件不受影响。"
             alert.addButton(withTitle: "恢复索引"); alert.addButton(withTitle: "取消")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
+            task?.cancel(); stopDiscoveryPreviews()
             try store?.restore(data); reload()
         } catch { self.error = error.localizedDescription }
     }

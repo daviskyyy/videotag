@@ -58,3 +58,5 @@
 !/app/Tools/test-discovery.sh
 
 !/app/Tools/test-interactions.sh
+
+!/app/Tools/test-import.sh

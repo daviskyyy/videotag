@@ -3,7 +3,9 @@ import AppKit
 
 // Scope commands to the active library window, never another window's model.
 struct LibraryActions {
+    var canCollect: Bool
     var collect: () -> Void
+    var collectFiles: () -> Void
     var search: () -> Void
     var toggleNavigation: () -> Void
     var togglePreview: () -> Void
@@ -36,7 +38,8 @@ struct AppCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .appInfo) { Button("关于 Videotag") { openWindow(id: "about") } }
         CommandGroup(replacing: .newItem) {
-            Button("收录素材…") { actions?.collect() }.keyboardShortcut("i").disabled(actions == nil)
+            Button("收录素材…") { actions?.collect() }.keyboardShortcut("i").disabled(actions?.canCollect != true)
+            Button("选择文件并收录…") { actions?.collectFiles() }.disabled(actions?.canCollect != true)
         }
         CommandGroup(after: .textEditing) {
             Button("搜索素材") { actions?.search() }.keyboardShortcut("f").disabled(actions == nil)
@@ -113,9 +116,13 @@ struct AppHelpView: View {
             VStack(alignment: .leading, spacing: 20) {
                 Text("Videotag 使用帮助").font(.title2.weight(.semibold))
                 Text("收录 → 打标签 → 搜索 → 截取或拖出").font(.headline)
-                Text("收录只记录原文件位置。标签可写成「喂奶/冲奶」，父标签包含子标签；按 ⌘ 或 ⇧ 多选素材后可批量编辑标签。选中卡片拖出即可交付原文件。")
+                Text("点击「＋ 收录素材」，选择文件夹或扫描这台 Mac。开始后素材直接进入全部素材，可停止、查看本次新增或撤销本次新增。单个文件可从「文件 → 选择文件并收录」添加。仅记录原文件位置。")
+                Text("标签可写成「喂奶/冲奶」，父标签包含子标签。点击标签查看同标签素材，右侧只有叉号会移除关联。按 ⌘ 或 ⇧ 多选或从空白处框选，再批量编辑标签；拖动选中卡片可交付原文件。")
+                Text("视频悬停显示中央播放按钮，点击可在缩略图里播放；右侧预览也使用中央播放控制。同一时间只播放一条。")
                 Text("视频截取").font(.headline)
-                Text("拖动预览下方轨道的两端，再点击明确标注方式的保存按钮。另存生成新条目并继承标签；修改当前视频会在验证成功后替换原文件，不保留裁前副本。退出应用不保留未保存的截取范围。")
+                Text("点击或拖动轨道中间查看对应时间的画面，不改变截取范围。拖动预览下方轨道的两端，再点击明确标注方式的保存按钮。另存生成新条目并继承标签；修改当前视频会在验证成功后替换原文件，不保留裁前副本。退出应用不保留未保存的截取范围。")
+                Text("移出与撤销").font(.headline)
+                Text("选中素材后点击「移出素材库」或使用右键菜单。原文件保留，可点击底部「撤销移出」恢复。移出的原路径会被自动扫描忽略，主动选择文件或文件夹可以重新收录。撤销本次新增只撤回该批新索引，不影响此前已有素材；也可通过撤销移出恢复。")
                 Text("数据和备份").font(.headline)
                 Text("标签与索引独立保存。使用「素材库 → 备份标签和索引」创建备份，原媒体需另行备份。失联文件可在预览中重新关联。")
                 Text("常用快捷键").font(.headline)
