@@ -343,16 +343,6 @@ struct LibraryView: View {
     @FocusState private var searchFocused: Bool
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Button { navOpen.toggle() } label: { Image(systemName: "sidebar.left").frame(width: 28, height: 28).contentShape(Rectangle()) }
-                    .buttonStyle(.plain).help(navOpen ? "收起左侧导航" : "展开左侧导航")
-                    .accessibilityLabel(navOpen ? "收起左侧导航" : "展开左侧导航")
-                Spacer()
-                Button { model.previewOpen.toggle() } label: { Image(systemName: "sidebar.right").frame(width: 28, height: 28).contentShape(Rectangle()) }
-                    .buttonStyle(.plain).help(model.previewOpen ? "收起预览" : "展开预览")
-                    .accessibilityLabel(model.previewOpen ? "收起预览" : "展开预览")
-            }.padding(.horizontal, 16).frame(height: 42)
-            Divider()
             HStack(spacing: 0) {
             if navOpen { sidebar; Divider() }
             VStack(alignment: .leading, spacing: 0) {
@@ -428,6 +418,27 @@ struct LibraryView: View {
             if model.previewOpen { Divider(); LibraryPreview(model: model, asset: model.preview) }
             }
         }.disabled(model.mediaBusy).tint(VideotagPalette.accent).frame(minWidth: 1050, minHeight: 680).preferredColorScheme(.light)
+            // Keep both controls in the native window toolbar, outside the
+            // conditional columns. AppKit owns titlebar dragging and double-clicks.
+            .toolbar(removing: .title)
+            .toolbar {
+                ToolbarItem(placement: .navigation) {
+                    Button { navOpen.toggle() } label: {
+                        Image(systemName: "sidebar.left").frame(width: 28, height: 28).contentShape(Rectangle())
+                    }
+                    .help(navOpen ? "收起左侧导航" : "展开左侧导航")
+                    .accessibilityLabel(navOpen ? "收起左侧导航" : "展开左侧导航")
+                    .disabled(model.mediaBusy)
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button { model.previewOpen.toggle() } label: {
+                        Image(systemName: "sidebar.right").frame(width: 28, height: 28).contentShape(Rectangle())
+                    }
+                    .help(model.previewOpen ? "收起预览" : "展开预览")
+                    .accessibilityLabel(model.previewOpen ? "收起预览" : "展开预览")
+                    .disabled(model.mediaBusy)
+                }
+            }
             .focusedSceneValue(\.libraryActions, (model.mediaBusy || collectOpen) ? nil : LibraryActions(
                 canCollect: model.store != nil && !model.importRunning,
                 collect: { guard model.store != nil, !model.importRunning else { return }; collectOpen = true },
