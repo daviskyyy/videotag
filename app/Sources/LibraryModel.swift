@@ -14,6 +14,7 @@ final class LibraryModel: ObservableObject {
     @Published var assets: [LibraryAsset] = []
     @Published var records: [MediaRecord] = []
     @Published var tagPaths: [String] = []
+    @Published private(set) var recentTagPaths: [String] = []
     @Published var thumbnails: [String: NSImage] = [:]
     @Published var durations: [String: Double] = [:]
     @Published var failures: Set<String> = []
@@ -43,6 +44,7 @@ final class LibraryModel: ObservableObject {
     let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies", isDirectory: true)
     let isDiscovery: Bool
     let store: LibraryStore?
+    private let tagHistory: TagUsageHistory
     var clipDrafts: [String: ClipDraft] = [:]
     private var task: Task<Void, Never>?
     private var discoveryPreviewGeneration = UUID()
@@ -92,6 +94,8 @@ final class LibraryModel: ObservableObject {
 
     init(discovery: Bool = false, store: LibraryStore? = nil) {
         isDiscovery = discovery
+        tagHistory = TagUsageHistory(defaults: store == nil && !discovery ? .standard : nil)
+        recentTagPaths = tagHistory.paths
         do { self.store = try store ?? LibraryStore() }
         catch { self.store = nil; self.error = error.localizedDescription; status = error.localizedDescription }
     }
@@ -201,18 +205,32 @@ final class LibraryModel: ObservableObject {
             guard let store else { return false }
             let added = try store.collect(selected, tags: tags)
             try reloadRecords()
+            rememberTagUse(tags)
             reload()
             status = "已新增收录 \(added) 项，已有素材不会重复创建"
             return true
         } catch { self.error = error.localizedDescription; return false }
     }
-    func changeTags(ids: Set<String>, add: [String] = [], remove: [String] = []) {
-        do { try store?.editTags(ids: ids, add: add, remove: remove); try reloadRecords(); status = "标签已保存" }
-        catch { self.error = error.localizedDescription }
+    @discardableResult
+    func changeTags(ids: Set<String>, add: [String] = [], remove: [String] = []) -> Bool {
+        do {
+            guard let store, !ids.isEmpty else { return false }
+            try store.editTags(ids: ids, add: add, remove: remove)
+            try reloadRecords(); rememberTagUse(add); status = "标签已保存"
+            return true
+        } catch { self.error = error.localizedDescription; return false }
     }
-    func createTag(_ tag: String) {
-        do { try store?.createTag(tag); try reloadRecords() }
-        catch { self.error = error.localizedDescription }
+    @discardableResult
+    func createTag(_ tag: String) -> Bool {
+        do {
+            guard let store else { return false }
+            try store.createTag(tag); try reloadRecords(); rememberTagUse([tag])
+            return true
+        } catch { self.error = error.localizedDescription; return false }
+    }
+    func rememberTagUse(_ tags: [String]) {
+        guard !tags.isEmpty else { return }
+        tagHistory.record(tags); recentTagPaths = tagHistory.paths
     }
     func deleteTag(_ tag: String) {
         let alert = NSAlert()

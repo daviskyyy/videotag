@@ -37,6 +37,7 @@ extension LibraryModel {
                 let result = try store.importDiscovered(progress.assets, batch: batch, tags: tags, respectIgnored: respectIgnored)
                 importAdded += result.added; importExisting += result.existing; importIgnored += result.ignored; importUnavailable += result.unavailable
                 try reloadRecords(refreshAvailability: false)
+                if result.added > 0 { rememberTagUse(tags) }
             }
             importInaccessible = progress.inaccessible
             importDirectory = progress.directory

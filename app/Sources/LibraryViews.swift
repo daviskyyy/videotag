@@ -23,34 +23,6 @@ struct TagChip: View {
     }
 }
 
-struct TagInput: NSViewRepresentable {
-    @Binding var text: String
-    var suggestions: [String]
-    let submit: () -> Void
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-    func makeNSView(context: Context) -> NSComboBox {
-        let combo = NSComboBox()
-        combo.completes = true
-        combo.placeholderString = "输入标签，回车添加"
-        combo.font = .systemFont(ofSize: 13)
-        combo.delegate = context.coordinator
-        combo.target = context.coordinator
-        combo.action = #selector(Coordinator.commit)
-        return combo
-    }
-    func updateNSView(_ combo: NSComboBox, context: Context) {
-        context.coordinator.parent = self
-        if combo.objectValues.compactMap({ $0 as? String }) != suggestions { combo.removeAllItems(); combo.addItems(withObjectValues: suggestions) }
-        if combo.stringValue != text { combo.stringValue = text }
-    }
-    final class Coordinator: NSObject, NSComboBoxDelegate {
-        var parent: TagInput
-        init(_ parent: TagInput) { self.parent = parent }
-        func controlTextDidChange(_ obj: Notification) { if let combo = obj.object as? NSComboBox { parent.text = combo.stringValue } }
-        @objc func commit(_ combo: NSComboBox) { parent.text = combo.stringValue; if !combo.stringValue.isEmpty { parent.submit() } }
-    }
-}
-
 struct TagEditor: View {
     @ObservedObject var model: LibraryModel
     let ids: Set<String>
@@ -59,19 +31,19 @@ struct TagEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(ids.count > 1 ? "标签 · 已选 \(ids.count) 项" : "标签").font(.headline)
-            HStack {
-                TagInput(text: $input, suggestions: model.tagPaths) { add() }.frame(height: 28)
-                Button { add() } label: { Image(systemName: "plus") }.help("添加标签")
-            }
+            TagInput(text: $input, suggestions: model.tagPaths, recent: model.recentTagPaths, excluded: commonTags) { tag in
+                model.changeTags(ids: ids, add: [tag])
+            }.id(ids.sorted().joined(separator: "|"))
             if ids.count > 1 { Text("添加或移除会应用于这 \(ids.count) 项素材").font(.caption).foregroundStyle(.secondary) }
             ForEach(tags, id: \.self) { tag in
                 HStack { TagChip(text: tag, onRemove: { model.changeTags(ids: ids, remove: [tag]) }) { model.showTag(tag) }; Spacer() }
             }
-        }
+        }.onChange(of: ids) { _, _ in input = "" }
     }
-    private func add() {
-        guard !input.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        model.changeTags(ids: ids, add: [input]); input = ""
+    private var commonTags: Set<String> {
+        let records = model.records.filter { ids.contains($0.id) }
+        guard let first = records.first else { return [] }
+        return records.dropFirst().reduce(Set(first.tags)) { $0.intersection($1.tags) }
     }
 }
 
@@ -81,6 +53,7 @@ struct CollectionSheet: View {
     @State private var step = ""
     @State private var recursive = true
     @State private var tags: [String]
+    @State private var tagInput = ""
     @State private var scopes: [DiscoveryScope]
     init(parent: LibraryModel) {
         self.parent = parent
@@ -104,7 +77,7 @@ struct CollectionSheet: View {
                 Text("选定后直接收录到全部素材，原文件保持原名原位。").foregroundStyle(.secondary)
                 Toggle("包含子文件夹", isOn: $recursive)
                 tagContext
-                Button("选择文件夹并收录…") { chooseFolders() }.buttonStyle(.borderedProminent)
+                Button("选择文件夹并收录…") { chooseFolders() }.buttonStyle(.borderedProminent).disabled(!tagInput.isEmpty)
             } else {
                 Text("选择扫描范围，发现的素材会直接加入全部素材。").foregroundStyle(.secondary)
                 ScrollView {
@@ -125,7 +98,7 @@ struct CollectionSheet: View {
                     Button("开始扫描并收录") {
                         parent.startImport(roots: scopes.filter(\.enabled).map(\.url), recursive: true, tags: tags, respectIgnored: true)
                         dismiss()
-                    }.buttonStyle(.borderedProminent).disabled(!scopes.contains { $0.enabled })
+                    }.buttonStyle(.borderedProminent).disabled(!tagInput.isEmpty || !scopes.contains { $0.enabled })
                 }
                 tagContext
             }
@@ -134,14 +107,15 @@ struct CollectionSheet: View {
         }.padding(26).frame(width: 510).tint(VideotagPalette.accent)
     }
     private var tagContext: some View {
-        Group {
-            if !tags.isEmpty {
-                HStack {
-                    Text("新增素材添加标签").font(.caption).foregroundStyle(.secondary)
-                    ForEach(tags, id: \.self) { tag in
-                        TagChip(text: tag, onRemove: { tags.removeAll { $0 == tag } }) { }
-                    }
-                }
+        VStack(alignment: .leading, spacing: 8) {
+            Text("新增素材添加标签").font(.caption).foregroundStyle(.secondary)
+            TagInput(text: $tagInput, suggestions: parent.tagPaths + tags, recent: parent.recentTagPaths, excluded: Set(tags)) { tag in
+                if !tags.contains(tag) { tags.append(tag) }
+                return true
+            }
+            if !tagInput.isEmpty { Text("请先回车确认标签，或清空输入，再开始收录").font(.caption).foregroundStyle(.secondary) }
+            ForEach(tags, id: \.self) { tag in
+                TagChip(text: tag, onRemove: { tags.removeAll { $0 == tag } }) { }
             }
         }
     }
@@ -448,8 +422,11 @@ struct LibraryView: View {
                 .popover(isPresented: $createTagOpen) {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("新标签").font(.headline)
-                        TextField("例如 喂奶/冲奶", text: $newTag).frame(width: 220).onSubmit { model.createTag(newTag); newTag = ""; createTagOpen = false }
-                        Button("创建") { model.createTag(newTag); newTag = ""; createTagOpen = false }.disabled(newTag.isEmpty)
+                        TagInput(text: $newTag, suggestions: model.tagPaths, recent: model.recentTagPaths) { tag in
+                            guard model.createTag(tag) else { return false }
+                            createTagOpen = false
+                            return true
+                        }.frame(width: 270)
                     }.padding(18)
                 }
             ScrollView {

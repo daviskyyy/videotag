@@ -60,3 +60,5 @@
 !/app/Tools/test-interactions.sh
 
 !/app/Tools/test-import.sh
+
+!/app/Tools/test-tags.sh
