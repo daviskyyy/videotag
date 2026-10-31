@@ -422,22 +422,7 @@ struct LibraryView: View {
             // conditional columns. AppKit owns titlebar dragging and double-clicks.
             .toolbar(removing: .title)
             .toolbar {
-                ToolbarItem(placement: .navigation) {
-                    Button { navOpen.toggle() } label: {
-                        Image(systemName: "sidebar.left").frame(width: 28, height: 28).contentShape(Rectangle())
-                    }
-                    .help(navOpen ? "收起左侧导航" : "展开左侧导航")
-                    .accessibilityLabel(navOpen ? "收起左侧导航" : "展开左侧导航")
-                    .disabled(model.mediaBusy)
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button { model.previewOpen.toggle() } label: {
-                        Image(systemName: "sidebar.right").frame(width: 28, height: 28).contentShape(Rectangle())
-                    }
-                    .help(model.previewOpen ? "收起预览" : "展开预览")
-                    .accessibilityLabel(model.previewOpen ? "收起预览" : "展开预览")
-                    .disabled(model.mediaBusy)
-                }
+                LibraryWindowToolbar(navigationOpen: $navOpen, previewOpen: $model.previewOpen, enabled: !model.mediaBusy)
             }
             .focusedSceneValue(\.libraryActions, (model.mediaBusy || collectOpen) ? nil : LibraryActions(
                 canCollect: model.store != nil && !model.importRunning,
