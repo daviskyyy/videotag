@@ -65,7 +65,6 @@ struct EditableAssetTagRow: View {
     @ObservedObject var model: LibraryModel
     let ids: Set<String>
     let tag: String
-    @State private var hovered = false
     var body: some View {
         HStack {
             TagChip(text: tag, onRemove: { model.changeTags(ids: ids, remove: [tag]) }) { model.showTag(tag) }
@@ -75,9 +74,8 @@ struct EditableAssetTagRow: View {
                     .disabled(!model.canEditTags)
             } label: { Image(systemName: "ellipsis").frame(width: 20, height: 24) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .opacity(hovered ? 1 : 0).allowsHitTesting(hovered)
                 .help("只编辑所选素材的标签").accessibilityLabel("编辑标签 " + tag)
-        }.onHover { hovered = $0 }
+        }.frame(maxWidth: .infinity).contentShape(Rectangle())
             .contextMenu {
                 Button("编辑所选素材的标签…") { model.beginTagEdit(tag, scope: .assets(ids)) }.disabled(!model.canEditTags)
             }
