@@ -15,6 +15,11 @@ final class LibraryModel: ObservableObject {
     @Published var records: [MediaRecord] = []
     @Published var tagPaths: [String] = []
     @Published private(set) var recentTagPaths: [String] = []
+    @Published private(set) var tagTree = TagTree()
+    @Published private(set) var expandedTagPaths: Set<String> = []
+    @Published private(set) var visibleTagRows: [TagTreeNode] = []
+    @Published private(set) var sidebarReveal: TagRevealRequest?
+    @Published private(set) var untaggedCount = 0
     @Published var thumbnails: [String: NSImage] = [:]
     @Published var durations: [String: Double] = [:]
     @Published var failures: Set<String> = []
@@ -45,6 +50,7 @@ final class LibraryModel: ObservableObject {
     let isDiscovery: Bool
     let store: LibraryStore?
     private let tagHistory: TagUsageHistory
+    private let tagExpansion: TagTreeExpansion
     var clipDrafts: [String: ClipDraft] = [:]
     private var task: Task<Void, Never>?
     private var discoveryPreviewGeneration = UUID()
@@ -92,10 +98,11 @@ final class LibraryModel: ObservableObject {
     var selectedRecords: [MediaRecord] { records.filter { selection.contains($0.id) } }
     var selectedTags: [String] { Array(Set(selectedRecords.flatMap(\.tags))).sorted() }
 
-    init(discovery: Bool = false, store: LibraryStore? = nil) {
+    init(discovery: Bool = false, store: LibraryStore? = nil, sidebarDefaults: UserDefaults? = nil) {
         isDiscovery = discovery
         tagHistory = TagUsageHistory(defaults: store == nil && !discovery ? .standard : nil)
         recentTagPaths = tagHistory.paths
+        tagExpansion = TagTreeExpansion(defaults: sidebarDefaults ?? (store == nil && !discovery ? .standard : nil))
         do { self.store = try store ?? LibraryStore() }
         catch { self.store = nil; self.error = error.localizedDescription; status = error.localizedDescription }
     }
@@ -121,18 +128,38 @@ final class LibraryModel: ObservableObject {
         if let id = previewID, !assets.contains(where: { $0.id == id }) { previewID = nil }
     }
     func record(_ id: String) -> MediaRecord? { records.first { $0.id == id } }
-    func showTag(_ tag: String) {
+    func showTag(_ tag: String, revealInSidebar: Bool = true) {
+        guard tagTree.nodes[tag] != nil else { return }
+        if revealInSidebar {
+            tagExpansion.reveal(tag, in: tagTree)
+            refreshVisibleTags()
+        }
         section = .tag(tag)
         query = LibraryQuery()
+        sidebarReveal = revealInSidebar ? TagRevealRequest(path: tag) : nil
     }
     func tags(for id: String) -> [String] { record(id)?.tags ?? [] }
-    func count(tag: String) -> Int { records.filter { record in record.tags.contains { TagPath.includes(tag, $0) } }.count }
+    func count(tag: String) -> Int { tagTree.nodes[tag]?.count ?? 0 }
+    func toggleTagExpansion(_ tag: String) {
+        guard !mediaBusy, tagTree.nodes[tag]?.hasChildren == true else { return }
+        tagExpansion.toggle(tag, in: tagTree)
+        refreshVisibleTags()
+    }
+    private func refreshVisibleTags() {
+        expandedTagPaths = tagExpansion.paths
+        visibleTagRows = tagTree.visibleRows(expanded: expandedTagPaths)
+    }
     func reloadRecords(refreshAvailability: Bool = true) throws {
         guard let store else { return }
         records = try store.records()
         latestBatchID = try store.latestImportBatch()
         canUndoRemoval = try store.latestRemovalOperation() != nil
         tagPaths = try store.tags()
+        tagTree = TagTree(paths: tagPaths, records: records)
+        tagExpansion.reconcile(tagTree)
+        refreshVisibleTags()
+        untaggedCount = records.filter { $0.tags.isEmpty }.count
+        if let sidebarReveal, tagTree.nodes[sidebarReveal.path] == nil { self.sidebarReveal = nil }
         if refreshAvailability {
             availability = Dictionary(uniqueKeysWithValues: records.map { ($0.id, FileAvailability.of($0)) })
         } else {

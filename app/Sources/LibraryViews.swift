@@ -395,7 +395,7 @@ struct LibraryView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 12) {
             navRow("全部素材", count: model.records.count, section: .all)
-            navRow("待打标签", count: model.records.filter { $0.tags.isEmpty }.count, section: .untagged)
+            navRow("待打标签", count: model.untaggedCount, section: .untagged)
             HStack { Text("标签").font(.caption).foregroundStyle(.secondary); Spacer(); Button { createTagOpen = true } label: { Image(systemName: "plus") }.buttonStyle(.plain) }
                 .padding(.top, 18)
                 .popover(isPresented: $createTagOpen) {
@@ -408,15 +408,7 @@ struct LibraryView: View {
                         }.frame(width: 270)
                     }.padding(18)
                 }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(model.tagPaths, id: \.self) { tag in
-                        SidebarTagRow(tag: tag, count: model.count(tag: tag), selected: model.section == .tag(tag)) { model.showTag(tag) }
-                            .padding(.leading, CGFloat(min(6, tag.split(separator: "/").count-1))*11)
-                            .contextMenu { Button("删除标签…") { model.deleteTag(tag) } }
-                    }
-                }
-            }
+            SidebarTagTree(model: model)
             Menu("备份与恢复") { Button("备份标签和索引…") { model.exportBackup() }; Button("恢复标签和索引…") { model.restoreBackup() } }
         }.padding(16).frame(width: 205).background(Color.gray.opacity(0.045))
     }
@@ -425,26 +417,5 @@ struct LibraryView: View {
             HStack { Text(name); Spacer(); Text("\(count)").font(.caption).foregroundStyle(.secondary) }
                 .padding(9).frame(maxWidth: .infinity).background(model.section == section ? VideotagPalette.soft : .clear, in: RoundedRectangle(cornerRadius: 7)).contentShape(Rectangle())
         }.buttonStyle(.plain)
-    }
-}
-
-struct SidebarTagRow: View {
-    let tag: String
-    let count: Int
-    let selected: Bool
-    let action: () -> Void
-    @State private var hovered = false
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 7) {
-                Image(systemName: "number").font(.caption).foregroundStyle(.secondary)
-                Text(tag.split(separator: "/").last.map(String.init) ?? tag).lineLimit(1)
-                Spacer(minLength: 2)
-                Text("\(count)").font(.caption).foregroundStyle(.secondary)
-            }.padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
-                .foregroundStyle(selected ? Color.primary : Color.secondary)
-                .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(selected ? 0.075 : hovered ? 0.04 : 0)))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover { hovered = $0 }.help(tag)
     }
 }
