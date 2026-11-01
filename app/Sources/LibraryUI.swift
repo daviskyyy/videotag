@@ -158,6 +158,12 @@ struct NativeAssetGrid: NSViewRepresentable {
         }
         let wanted = Set(model.assets.enumerated().compactMap { model.selection.contains($0.element.id) ? IndexPath(item: $0.offset, section: 0) : nil })
         if collection.selectionIndexPaths != wanted { collection.selectionIndexPaths = wanted }
+        if let request = model.gridReveal, coordinator.revealToken != request.token,
+           let index = model.assets.firstIndex(where: { $0.id == request.assetID }) {
+            collection.layoutSubtreeIfNeeded()
+            collection.scrollToItems(at: [IndexPath(item: index, section: 0)], scrollPosition: .centeredVertically)
+            coordinator.revealToken = request.token
+        }
     }
 
     final class Coordinator: NSObject, NSCollectionViewDataSource, NSCollectionViewDelegate {
@@ -165,6 +171,7 @@ struct NativeAssetGrid: NSViewRepresentable {
         weak var collection: MarqueeCollectionView?
         var ids: [String] = []
         var syncing = false
+        var revealToken: UUID?
         private var delivery: PreparedDelivery?
         init(_ model: LibraryModel) { self.model = model }
         func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int { model.assets.count }

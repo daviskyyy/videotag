@@ -162,7 +162,7 @@ struct LibraryPreview: View {
     @AppStorage("videotag.rememberSaveMode") private var remember = false
     private var previewKey: String {
         guard let asset else { return "empty" }
-        return asset.id + "|" + asset.url.path + "|" + (model.availability[asset.id]?.rawValue ?? "")
+        return asset.id + "|" + asset.url.path + "|" + (model.availability[asset.id]?.rawValue ?? "") + "|" + model.previewRevision.uuidString
     }
     var body: some View {
         VStack(spacing: 0) {
@@ -239,14 +239,7 @@ struct LibraryPreview: View {
         media.player.pause()
         let start = media.start, end = media.end
         saveDraft()
-        model.saveClip(record, start: start, end: end, replace: mode == "修改当前视频", started: { media.clear() }, finished: {
-            Task {
-                try? await media.load(asset.url)
-                if let draft = model.clipDrafts[asset.id], draft.end <= media.duration {
-                    media.start = draft.start; media.end = draft.end; media.seek(draft.start)
-                }
-            }
-        })
+        model.saveClip(record, start: start, end: end, replace: mode == "修改当前视频", started: { media.clear() })
     }
 }
 
@@ -330,6 +323,7 @@ struct LibraryView: View {
                     Text(model.selection.isEmpty ? "\(model.assets.count) 项素材" : "已选 \(model.selection.count) 项").font(.caption).foregroundStyle(.secondary)
                     Spacer()
                 }.padding(.horizontal, 18).padding(.vertical, 6)
+                if let result = model.clipSaveResult { ClipSaveResultBanner(model: model, result: result) }
                 NativeAssetGrid(model: model)
                     .overlay {
                         if model.assets.isEmpty {

@@ -66,3 +66,4 @@
 !/app/Tools/test-tag-tree.sh
 
 !/app/Tools/test-tag-changes.sh
+!/app/Tools/test-clip-save.sh

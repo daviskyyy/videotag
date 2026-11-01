@@ -28,6 +28,9 @@ final class LibraryModel: ObservableObject {
     @Published var selection: Set<String> = []
     @Published var previewID: String?
     @Published var previewOpen = false
+    @Published var previewRevision = UUID()
+    @Published var clipSaveResult: ClipSaveResult?
+    @Published var gridReveal: AssetRevealRequest?
     @Published var cellWidth = 180.0
     @Published var loading = false
     @Published var mediaBusy = false { didSet { Self.broadcastActivity(except: self) } }
@@ -303,6 +306,7 @@ final class LibraryModel: ObservableObject {
         suppressTagFilters = true
         defer { suppressTagFilters = false; applyFilters() }
         if plan.isGlobal {
+            if var result = clipSaveResult { result.tags = plan.remapped(result.tags); clipSaveResult = result }
             tagHistory.remap(plan); recentTagPaths = tagHistory.paths
             tagExpansion.remap(plan)
             if case .tag(let path) = section { section = .tag(plan.remap(path)) }
@@ -365,50 +369,112 @@ final class LibraryModel: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    func saveClip(_ record: MediaRecord, start: Double, end: Double, replace: Bool, started: () -> Void, finished: @escaping () -> Void) {
-        guard !mediaBusy, let store else { return }
-        let source = record.asset.url
-        var destination = source
+    func saveClip(_ record: MediaRecord, start: Double, end: Double, replace: Bool, started: @escaping () -> Void) {
+        guard !mediaBusy, store != nil else { return }
+        guard clipSaveResult?.needsRetry != true else {
+            error = "请先重试上次保存结果，或关闭结果提示后再保存新片段。"; return
+        }
+        var destination = record.asset.url
         if !replace {
             let panel = NSSavePanel()
             panel.title = "保存为新视频"
             panel.allowedContentTypes = [.quickTimeMovie, .mpeg4Movie]
-            panel.directoryURL = source.deletingLastPathComponent()
-            panel.nameFieldStringValue = source.deletingPathExtension().lastPathComponent + "_片段_" + String(Int(Date().timeIntervalSince1970)) + ".mov"
+            panel.directoryURL = destination.deletingLastPathComponent()
+            panel.nameFieldStringValue = destination.deletingPathExtension().lastPathComponent + "_片段_" + String(Int(Date().timeIntervalSince1970)) + ".mov"
             guard panel.runModal() == .OK, let url = panel.url else { return }
             destination = url
         }
+        Task { await performClipSave(record, start: start, end: end, replace: replace, destination: destination, started: started) }
+    }
+
+    // The panel wrapper and isolated checks share this same save pipeline.
+    func performClipSave(_ record: MediaRecord, start: Double, end: Double, replace: Bool, destination: URL, started: () -> Void = {}) async {
+        guard !mediaBusy, store != nil, clipSaveResult?.needsRetry != true else { return }
         let tags = self.tags(for: record.id)
-        mediaBusy = true
-        task?.cancel(); loading = false
+        mediaBusy = true; task?.cancel(); loading = false
+        clipSaveResult = nil
         started()
-        Task {
-            var fileSaved = false
-            do {
-                _ = try FileDelivery.prepare([record.asset])
-                let info: MediaInfo
-                if replace { info = try await MediaEngine.replaceCurrentFile(source, start: start, end: end) }
-                else { info = try await MediaEngine.export(source, start: start, end: end, to: destination) }
-                fileSaved = true
-                if !replace { try store.collect([LibraryAsset(url: destination, isVideo: true)], tags: tags) }
-                let saved = try store.records().first { $0.path == destination.path }
-                if let saved {
-                    try store.updateMetadata(id: saved.id, duration: info.duration, width: info.width, height: info.height, url: destination)
-                    let (image, _) = try await MediaCatalog.thumbnail(saved.asset)
-                    try store.cacheThumbnail(image, id: saved.id)
-                    thumbnails[saved.id] = NSImage(cgImage: image, size: .zero)
-                }
-                clipDrafts.removeValue(forKey: record.id)
-                try reloadRecords()
-                status = replace ? "当前视频已修改，标签和素材记录保留" : "新视频已收录，并继承原素材标签"
-                mediaBusy = false
-                finished()
-            } catch {
-                mediaBusy = false
-                self.error = fileSaved ? "文件已保存，但索引或缩略图更新失败，请刷新素材库。\n\(error.localizedDescription)" : error.localizedDescription
-                finished()
+        defer { mediaBusy = false; previewRevision = UUID() }
+        do {
+            _ = try FileDelivery.prepare([record.asset])
+            let info: MediaInfo
+            if replace { info = try await MediaEngine.replaceCurrentFile(record.asset.url, start: start, end: end) }
+            else { info = try await MediaEngine.export(record.asset.url, start: start, end: end, to: destination) }
+            let result = ClipSaveResult(url: replace ? record.asset.url : destination.standardizedFileURL,
+                                        sourceID: record.id, tags: tags, replacing: replace, info: info)
+            clipSaveResult = result
+            clipDrafts.removeValue(forKey: record.id)
+            if replace {
+                thumbnails.removeValue(forKey: record.id)
+                try? FileManager.default.removeItem(at: store!.thumbnailURL(id: record.id))
             }
+            await finishClipIndex(result)
+        } catch {
+            // No result exists until the exporter has validated the saved file.
+            self.error = "视频未保存：\(error.localizedDescription)"
         }
+    }
+
+    func retryClipIndex() async {
+        guard !mediaBusy, let result = clipSaveResult, result.needsRetry else { return }
+        mediaBusy = true; task?.cancel(); loading = false
+        defer { mediaBusy = false; previewRevision = UUID() }
+        await finishClipIndex(result)
+    }
+
+    private func finishClipIndex(_ saved: ClipSaveResult) async {
+        guard let store else { return }
+        var result = saved
+        result.problem = nil
+        do {
+            _ = try FileDelivery.prepare([LibraryAsset(url: result.url, isVideo: true)])
+            if !result.indexed {
+                try store.collect([LibraryAsset(url: result.url, isVideo: true)], tags: result.tags)
+                result.indexed = true
+            }
+            guard let record = try store.records().first(where: { $0.path == result.url.path }) else {
+                throw MediaFailure.message("未找到已保存视频的素材记录")
+            }
+            result.recordID = record.id
+            try store.updateMetadata(id: record.id, duration: result.info.duration, width: result.info.width, height: result.info.height, url: result.url)
+            // Refresh the record even if thumbnail generation fails later.
+            try reloadRecords()
+            focusClipResult(record.id, clearFilters: false)
+            let (image, _) = try await MediaCatalog.thumbnail(record.asset)
+            try store.cacheThumbnail(image, id: record.id)
+            thumbnails[record.id] = NSImage(cgImage: image, size: .zero)
+            failures.remove(record.id)
+            status = result.replacing ? "当前视频已修改，标签和素材记录保留" : "新视频已收录，并继承原素材标签"
+        } catch {
+            result.problem = error.localizedDescription
+            status = result.indexed ? "文件已保存，素材信息更新未完成" : "新视频已保存，尚未收录"
+        }
+        clipSaveResult = result
+        // Other windows refresh the shared index without changing their selection.
+        for model in Self.openModels.allObjects where model !== self && model.store?.databaseURL == store.databaseURL {
+            do {
+                if result.replacing {
+                    model.thumbnails.removeValue(forKey: result.sourceID)
+                    if model.previewID == result.sourceID { model.previewRevision = UUID() }
+                }
+                try model.reloadRecords()
+            }
+            catch { model.error = "视频已保存，但此窗口刷新失败：\(error.localizedDescription)" }
+        }
+    }
+
+    func showClipSaveResult() {
+        guard let id = clipSaveResult?.recordID else { return }
+        do { try reloadRecords(); focusClipResult(id, clearFilters: true) }
+        catch { self.error = "视频已保存，但读取素材库失败：\(error.localizedDescription)" }
+    }
+    private func focusClipResult(_ id: String, clearFilters: Bool) {
+        if clearFilters, !assets.contains(where: { $0.id == id }) {
+            section = .all; query = LibraryQuery()
+        }
+        guard assets.contains(where: { $0.id == id }) else { return }
+        selection = [id]; previewID = id; previewOpen = true
+        gridReveal = AssetRevealRequest(assetID: id)
     }
 
     func didSelect(_ indices: Set<IndexPath>, preview index: Int? = nil, showPreview: Bool = true) {
