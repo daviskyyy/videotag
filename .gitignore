@@ -64,3 +64,5 @@
 !/app/Tools/test-tags.sh
 
 !/app/Tools/test-tag-tree.sh
+
+!/app/Tools/test-tag-changes.sh

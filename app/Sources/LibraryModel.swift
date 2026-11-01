@@ -11,6 +11,7 @@ struct ClipDraft { var start: Double; var end: Double }
 
 @MainActor
 final class LibraryModel: ObservableObject {
+    private static let openModels = NSHashTable<LibraryModel>.weakObjects()
     @Published var assets: [LibraryAsset] = []
     @Published var records: [MediaRecord] = []
     @Published var tagPaths: [String] = []
@@ -29,9 +30,9 @@ final class LibraryModel: ObservableObject {
     @Published var previewOpen = false
     @Published var cellWidth = 180.0
     @Published var loading = false
-    @Published var mediaBusy = false
+    @Published var mediaBusy = false { didSet { Self.broadcastActivity(except: self) } }
     @Published var status = ""
-    @Published var importRunning = false
+    @Published var importRunning = false { didSet { Self.broadcastActivity(except: self) } }
     @Published var importStatus = ""
     @Published var importDirectory = ""
     @Published var importAdded = 0
@@ -44,6 +45,8 @@ final class LibraryModel: ObservableObject {
     @Published var latestBatchID: String?
     @Published var canUndoRemoval = false
     @Published var error: String?
+    @Published var tagEditRequest: TagEditRequest?
+    @Published private(set) var lastTagRename: TagRenameEvent?
     @Published var section: LibrarySection = .all { didSet { applyFilters() } }
     @Published var query = LibraryQuery() { didSet { applyFilters() } }
     let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies", isDirectory: true)
@@ -51,6 +54,7 @@ final class LibraryModel: ObservableObject {
     let store: LibraryStore?
     private let tagHistory: TagUsageHistory
     private let tagExpansion: TagTreeExpansion
+    private var suppressTagFilters = false
     var clipDrafts: [String: ClipDraft] = [:]
     private var task: Task<Void, Never>?
     private var discoveryPreviewGeneration = UUID()
@@ -105,6 +109,7 @@ final class LibraryModel: ObservableObject {
         tagExpansion = TagTreeExpansion(defaults: sidebarDefaults ?? (store == nil && !discovery ? .standard : nil))
         do { self.store = try store ?? LibraryStore() }
         catch { self.store = nil; self.error = error.localizedDescription; status = error.localizedDescription }
+        Self.openModels.add(self)
     }
 
     deinit {
@@ -112,7 +117,7 @@ final class LibraryModel: ObservableObject {
         for work in discoveryPreviews.values { work.cancel() }
     }
     func applyFilters() {
-        guard !isDiscovery else { return }
+        guard !isDiscovery, !suppressTagFilters else { return }
         let batchIDs: Set<String>
         if case .batch(let id) = section { batchIDs = (try? store?.importBatchIDs(id)) ?? [] } else { batchIDs = [] }
         assets = records.filter { record in
@@ -258,6 +263,60 @@ final class LibraryModel: ObservableObject {
     func rememberTagUse(_ tags: [String]) {
         guard !tags.isEmpty else { return }
         tagHistory.record(tags); recentTagPaths = tagHistory.paths
+    }
+
+    var canEditTags: Bool {
+        guard let store else { return false }
+        return !Self.openModels.allObjects.contains {
+            $0.store?.databaseURL == store.databaseURL && ($0.mediaBusy || $0.importRunning)
+        }
+    }
+    private static func broadcastActivity(except source: LibraryModel) {
+        for model in openModels.allObjects where model !== source && model.store?.databaseURL == source.store?.databaseURL {
+            model.objectWillChange.send()
+        }
+    }
+    func beginTagEdit(_ source: String, scope: TagEditScope) {
+        guard canEditTags, tagTree.nodes[source] != nil else { return }
+        tagEditRequest = TagEditRequest(source: source, scope: scope)
+    }
+    func previewTagChange(_ request: TagEditRequest, target: String) throws -> TagChangePlan {
+        guard canEditTags, let store else { throw MediaFailure.message("请等待收录或视频保存完成后再编辑标签") }
+        return try store.planTagChange(request, target: target)
+    }
+    func saveTagChange(_ plan: TagChangePlan, allowMerge: Bool = false) throws {
+        guard canEditTags, let store else { throw MediaFailure.message("请等待收录或视频保存完成后再编辑标签") }
+        try store.applyTagChange(plan, allowMerge: allowMerge)
+        var ownRefreshError: Error?
+        for model in Self.openModels.allObjects where model.store?.databaseURL == store.databaseURL {
+            do { try model.adoptTagChange(plan) }
+            catch {
+                if model === self { ownRefreshError = error }
+                else { model.error = "标签已保存，但此窗口刷新失败，请刷新素材库。\n\(error.localizedDescription)" }
+            }
+        }
+        if let ownRefreshError { throw MediaFailure.message("标签已保存，但界面刷新失败，请关闭编辑框并刷新素材库。\n\(ownRefreshError.localizedDescription)") }
+        status = plan.isGlobal ? "标签路径已更新，涉及 \(plan.affectedCount) 项素材" : "已更新 \(plan.affectedCount) 项素材上的标签"
+    }
+    private func adoptTagChange(_ plan: TagChangePlan) throws {
+        let oldSelection = selection, oldPreview = previewID
+        suppressTagFilters = true
+        defer { suppressTagFilters = false; applyFilters() }
+        if plan.isGlobal {
+            tagHistory.remap(plan); recentTagPaths = tagHistory.paths
+            tagExpansion.remap(plan)
+            if case .tag(let path) = section { section = .tag(plan.remap(path)) }
+            var updated = query; updated.tags = plan.remapped(updated.tags); query = updated
+        } else {
+            tagHistory.record([plan.target]); recentTagPaths = tagHistory.paths
+        }
+        try reloadRecords(refreshAvailability: false)
+        selection = oldSelection; previewID = oldPreview
+        if plan.isGlobal {
+            tagExpansion.reveal(plan.target, in: tagTree); refreshVisibleTags()
+            sidebarReveal = TagRevealRequest(path: plan.target)
+            lastTagRename = TagRenameEvent(plan: plan)
+        }
     }
     func deleteTag(_ tag: String) {
         let alert = NSAlert()

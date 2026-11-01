@@ -224,6 +224,91 @@ final class LibraryStore {
         let targets = try tags().filter { TagPath.includes(tag, $0) }
         try transaction { for path in targets { try execute("DELETE FROM tags WHERE path=?", [.text(path)]) } }
     }
+
+    // Preview is read-only. Execution rebuilds this plan inside BEGIN IMMEDIATE
+    // so a stale confirmation cannot apply to a different set of associations.
+    func planTagChange(_ request: TagEditRequest, target input: String) throws -> TagChangePlan {
+        let source = try TagPath.normalize(request.source), target = try TagPath.normalize(input)
+        guard source == request.source, !target.contains("#") else { throw MediaFailure.message("标签路径不包含 #；请通过标签输入框选择名称") }
+        let catalog = Set(try tags())
+        guard catalog.contains(source) else { throw MediaFailure.message("原标签已不存在，请刷新后重新编辑") }
+        if request.scope == .library, source != target, TagPath.includes(source, target) {
+            throw MediaFailure.message("不能把标签移动到自己的子层级中")
+        }
+        let allRecords = try records()
+        switch request.scope {
+        case .assets(let ids):
+            let affected = allRecords.filter { ids.contains($0.id) && $0.tags.contains(source) }
+            guard !affected.isEmpty else { throw MediaFailure.message("所选素材已没有此标签，请刷新后重试") }
+            return TagChangePlan(request: request, target: target, catalogMapping: [:],
+                liveTags: Dictionary(uniqueKeysWithValues: affected.map { ($0.id, $0.tags.sorted()) }), removedTags: [:],
+                collisions: catalog.contains(target) && target != source ? [target] : [])
+        case .library:
+            let oldPaths = catalog.filter { TagPath.includes(source, $0) }
+            let mapping = Dictionary(uniqueKeysWithValues: try oldPaths.map { path -> (String, String) in
+                let result = target + path.dropFirst(source.count)
+                guard try TagPath.normalize(result) == result else { throw MediaFailure.message("新路径或子标签路径无效") }
+                return (path, result)
+            })
+            let affected = allRecords.filter { $0.tags.contains { TagPath.includes(source, $0) } }
+            let removed = try removedTagRecords().filter { $0.record.tags.contains { TagPath.includes(source, $0) } }
+            var destinations = Set(mapping.values)
+            for snapshot in removed {
+                for path in snapshot.record.tags where TagPath.includes(source, path) {
+                    let result = target + path.dropFirst(source.count)
+                    guard try TagPath.normalize(result) == result else { throw MediaFailure.message("恢复记录的子标签路径超出限制") }
+                    destinations.insert(result)
+                }
+            }
+            let collisions = source == target ? [] : destinations.intersection(catalog.subtracting(oldPaths))
+            return TagChangePlan(request: request, target: target, catalogMapping: mapping,
+                liveTags: Dictionary(uniqueKeysWithValues: affected.map { ($0.id, $0.tags.sorted()) }),
+                removedTags: Dictionary(uniqueKeysWithValues: removed.map { ($0.id, $0.record.tags.sorted()) }), collisions: collisions)
+        }
+    }
+
+    func applyTagChange(_ expected: TagChangePlan, allowMerge: Bool = false) throws {
+        try transaction {
+            let current = try planTagChange(expected.request, target: expected.target)
+            guard current == expected else { throw MediaFailure.message("标签或关联已变化，请重新选择目标并预览后保存") }
+            guard !current.isNoOp else { throw MediaFailure.message("新旧标签相同，无需修改") }
+            guard !current.requiresMerge || allowMerge else { throw MediaFailure.message("目标标签已存在，请先确认合并") }
+            if current.isGlobal {
+                for path in current.catalogMapping.values { try ensureTag(path) }
+            } else { try ensureTag(current.target) }
+
+            // Work from the original association snapshots, rather than updating
+            // paths in place: moving to an ancestor can make old/new paths overlap.
+            for (id, tags) in current.liveTags {
+                let transformed = current.isGlobal ? current.remapped(tags) : Array(Set(tags.map { $0 == current.request.source ? current.target : $0 }))
+                try execute("DELETE FROM asset_tags WHERE asset_id=?", [.text(id)])
+                for path in transformed {
+                    try execute("INSERT OR IGNORE INTO asset_tags VALUES(?,?)", [.text(id), .text(path)])
+                }
+            }
+            if current.isGlobal {
+                for snapshot in try removedTagRecords() where current.removedTags[snapshot.id] != nil {
+                    var record = snapshot.record
+                    record.tags = current.remapped(record.tags).sorted()
+                    try execute("UPDATE removed_records SET record=? WHERE id=?", [.data(try JSONEncoder().encode(record)), .text(snapshot.id)])
+                }
+                let retained = Set(current.catalogMapping.values.flatMap(TagPath.ancestors))
+                for old in current.catalogMapping.keys where !retained.contains(old) {
+                    try execute("DELETE FROM tags WHERE path=?", [.text(old)])
+                }
+            }
+        }
+    }
+
+    private func removedTagRecords() throws -> [(id: String, record: MediaRecord)] {
+        var result: [(String, MediaRecord)] = []
+        try rows("SELECT id,record FROM removed_records") { stmt in
+            guard let bytes = sqlite3_column_blob(stmt, 1) else { throw MediaFailure.message("移出恢复记录不可读，未修改标签") }
+            let record = try JSONDecoder().decode(MediaRecord.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 1))))
+            result.append((string(stmt, 0), record))
+        }
+        return result
+    }
     func updateMetadata(id: String, duration: Double?, width: Double, height: Double, url: URL) throws {
         let attrs = try url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
         try execute("UPDATE assets SET duration=?,width=?,height=?,source_modified=?,source_size=? WHERE id=?", [duration.map(SQLValue.number) ?? .null, .number(width), .number(height), attrs.contentModificationDate.map { .number($0.timeIntervalSince1970) } ?? .null, attrs.fileSize.map { .int(Int64($0)) } ?? .null, .text(id)])

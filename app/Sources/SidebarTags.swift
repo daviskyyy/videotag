@@ -15,7 +15,7 @@ struct SidebarTagTree: View {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(model.visibleTagRows) { node in
                         SidebarTagRow(node: node, expanded: model.expandedTagPaths.contains(node.path), selected: model.section == .tag(node.path),
-                                      select: { model.showTag(node.path, revealInSidebar: false) }, toggle: { model.toggleTagExpansion(node.path) }, remove: { model.deleteTag(node.path) })
+                                      select: { model.showTag(node.path, revealInSidebar: false) }, toggle: { model.toggleTagExpansion(node.path) }, remove: { model.deleteTag(node.path) }, edit: { model.beginTagEdit(node.path, scope: .library) }, canEdit: model.canEditTags)
                             .id(node.path)
                             .transition(.opacity)
                     }
@@ -43,6 +43,8 @@ private struct SidebarTagRow: View {
     let select: () -> Void
     let toggle: () -> Void
     let remove: () -> Void
+    let edit: () -> Void
+    let canEdit: Bool
     @State private var hovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     // Keep deep paths operable within the fixed sidebar width; the tooltip
@@ -82,6 +84,8 @@ private struct SidebarTagRow: View {
                 }
                 Spacer().allowsHitTesting(false)
                 Menu {
+                    Button("重命名或移动…", action: edit).disabled(!canEdit)
+                    Divider()
                     Button("删除标签…", action: remove)
                 } label: {
                     Image(systemName: "ellipsis").font(.system(size: 12)).frame(width: 18, height: 28)
@@ -96,7 +100,11 @@ private struct SidebarTagRow: View {
             .animation(reduceMotion ? nil : SidebarMotion.standard, value: hovered)
             .animation(reduceMotion ? nil : SidebarMotion.standard, value: selected)
             .onHover { hovered = $0 }.help(node.path)
-            .contextMenu { Button("删除标签…", action: remove) }
+            .contextMenu {
+                Button("重命名或移动…", action: edit).disabled(!canEdit)
+                Divider()
+                Button("删除标签…", action: remove)
+            }
     }
 }
 

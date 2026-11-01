@@ -111,5 +111,9 @@ final class TagTreeExpansion {
         initialized = true
         if paths != previous { save() }
     }
+    func remap(_ plan: TagChangePlan) {
+        guard initialized else { return }
+        paths = Set(paths.map(plan.remap)); save()
+    }
     private func save() { defaults?.set(paths.sorted(), forKey: Self.key) }
 }

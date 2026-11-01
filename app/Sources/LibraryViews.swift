@@ -36,7 +36,7 @@ struct TagEditor: View {
             }.id(ids.sorted().joined(separator: "|"))
             if ids.count > 1 { Text("添加或移除会应用于这 \(ids.count) 项素材").font(.caption).foregroundStyle(.secondary) }
             ForEach(tags, id: \.self) { tag in
-                HStack { TagChip(text: tag, onRemove: { model.changeTags(ids: ids, remove: [tag]) }) { model.showTag(tag) }; Spacer() }
+                EditableAssetTagRow(model: model, ids: ids, tag: tag)
             }
         }.onChange(of: ids) { _, _ in input = "" }
     }
@@ -105,6 +105,9 @@ struct CollectionSheet: View {
             Text("仅保存索引，不移动或复制原文件。跳过系统、应用包、缓存与照片图库内部。可在主界面停止，或撤销本次新增。").font(.caption).foregroundStyle(.secondary)
             HStack { Spacer(); Button("取消") { dismiss() }.keyboardShortcut(.cancelAction) }
         }.padding(26).frame(width: 510).tint(VideotagPalette.accent)
+            .onChange(of: parent.lastTagRename) { _, event in
+                if let event { tags = event.plan.remapped(tags) }
+            }
     }
     private var tagContext: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -377,7 +380,7 @@ struct LibraryView: View {
             .toolbar {
                 LibraryWindowToolbar(navigationOpen: $navOpen, previewOpen: $model.previewOpen, enabled: !model.mediaBusy)
             }
-            .focusedSceneValue(\.libraryActions, (model.mediaBusy || collectOpen) ? nil : LibraryActions(
+            .focusedSceneValue(\.libraryActions, (model.mediaBusy || collectOpen || model.tagEditRequest != nil) ? nil : LibraryActions(
                 canCollect: model.store != nil && !model.importRunning,
                 collect: { guard model.store != nil, !model.importRunning else { return }; collectOpen = true },
                 collectFiles: { model.chooseAndCollectFiles() },
@@ -390,7 +393,8 @@ struct LibraryView: View {
             ))
             .task { model.reload() }
             .sheet(isPresented: $collectOpen) { CollectionSheet(parent: model) }
-            .alert("未能完成操作", isPresented: Binding(get: { model.error != nil && !collectOpen }, set: { if !$0 { model.error = nil } })) { Button("好") { model.error = nil } } message: { Text(model.error ?? "") }
+            .sheet(item: $model.tagEditRequest) { request in TagEditSheet(model: model, request: request) }
+            .alert("未能完成操作", isPresented: Binding(get: { model.error != nil && !collectOpen && model.tagEditRequest == nil }, set: { if !$0 { model.error = nil } })) { Button("好") { model.error = nil } } message: { Text(model.error ?? "") }
     }
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 12) {

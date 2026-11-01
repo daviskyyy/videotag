@@ -88,4 +88,8 @@ final class TagUsageHistory {
         paths = (normalized + paths).filter { seen.insert($0).inserted }.prefix(100).map { $0 }
         defaults?.set(paths, forKey: Self.key)
     }
+    func remap(_ plan: TagChangePlan) {
+        paths = plan.remapped(paths)
+        defaults?.set(paths, forKey: Self.key)
+    }
 }
