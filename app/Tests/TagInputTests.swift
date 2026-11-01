@@ -111,6 +111,42 @@ struct TagInputTests {
         let reopened = try LibraryStore(directory: root.appendingPathComponent("Index"))
         try check(try reopened.tags().contains("只创建/子标签") && reopened.records().map(\.tags) == beforeCreate, "关闭重开索引后保留新标签及已保存关联")
 
+        // Exercise actual AppKit row/clip geometry, including the last visible
+        // row before any wheel event and the final row after scrolling.
+        let rows = CandidateRows()
+        let list = TagCandidateListView()
+        list.table.dataSource = rows
+        for count in [1, 6, 8, 20] {
+            rows.count = count; list.table.reloadData()
+            list.setFrameSize(NSSize(width: 280, height: list.preferredHeight()))
+            list.needsLayout = true; list.layoutSubtreeIfNeeded()
+            let visible = list.scroll.documentVisibleRect
+            let lastInitiallyVisible = list.table.rect(ofRow: min(count, 8) - 1)
+            try check(lastInitiallyVisible.minY >= visible.minY && lastInitiallyVisible.maxY <= visible.maxY + 0.5,
+                      "\(count) 个候选首次布局时最后一条可见行完整显示，无需先滚动")
+        }
+        list.table.scrollRowToVisible(19)
+        let bottom = list.table.rect(ofRow: 19), viewport = list.scroll.documentVisibleRect
+        try check(bottom.minY >= viewport.minY && bottom.maxY <= viewport.maxY + 0.5, "长候选列表滚动到底后最后一条完整显示")
+        list.table.dataSource = nil
+
+        // No window is ordered on screen. The empty field reproduces the focus
+        // case in which there has never been a candidate panel to dismiss.
+        type("")
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 160),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        field.frame = NSRect(x: 20, y: 20, width: 240, height: 28)
+        window.contentView?.addSubview(field)
+        window.makeFirstResponder(field)
+        try check(field.currentEditor() != nil, "隐藏测试窗口中空输入框获得原生编辑焦点")
+        let outside = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 350, y: 130), modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        coordinator.handleEditingClick(outside)
+        try check(field.currentEditor() == nil && !coordinator.state.isOpen && text.isEmpty,
+                  "未打开候选时点击外部也结束输入焦点，不提交或遗留高亮")
+        field.removeFromSuperview(); window.close()
+
         let suite = "Videotag-tag-tests-\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -119,6 +155,11 @@ struct TagInputTests {
         try check(TagUsageHistory(defaults: defaults).paths == ["乙", "甲"], "隔离偏好持久化最近使用并去重")
         history.record((0..<150).map { "标签\($0)" })
         try check(history.paths.count == 100 && TagUsageHistory().paths.isEmpty, "历史有数量上限，注入测试素材库不访问正式偏好")
-        print("\(passed) 项标签输入检查通过；仅临时索引、自有文件和隔离偏好，未打开正式 App 或窗口。")
+        print("\(passed) 项标签输入检查通过；仅临时索引、自有文件、隔离偏好及未显示的测试窗口，未打开正式 App 或可见窗口。")
     }
+}
+
+private final class CandidateRows: NSObject, NSTableViewDataSource {
+    var count = 0
+    func numberOfRows(in tableView: NSTableView) -> Int { count }
 }

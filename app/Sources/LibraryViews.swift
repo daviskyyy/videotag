@@ -31,7 +31,7 @@ struct TagEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(ids.count > 1 ? "标签 · 已选 \(ids.count) 项" : "标签").font(.headline)
-            TagInput(text: $input, suggestions: model.tagPaths, recent: model.recentTagPaths, excluded: commonTags) { tag in
+            TagInput(text: $input, suggestions: model.tagPaths, recent: model.recentTagPaths, excluded: commonTags, showsHint: false) { tag in
                 model.changeTags(ids: ids, add: [tag])
             }.id(ids.sorted().joined(separator: "|"))
             if ids.count > 1 { Text("添加或移除会应用于这 \(ids.count) 项素材").font(.caption).foregroundStyle(.secondary) }
@@ -163,9 +163,7 @@ struct LibraryPreview: View {
     }
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("预览").font(.headline); Spacer()
-            }.padding(16)
+            PreviewHeader(model: model, asset: asset)
             if let asset {
                 VStack(spacing: 10) {
                     PreviewSurface(media: media, image: model.thumbnails[asset.id], isVideo: asset.isVideo)
@@ -192,27 +190,8 @@ struct LibraryPreview: View {
                 }.padding(.horizontal, 16).padding(.bottom, 12)
                 Divider()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
-                        TagEditor(model: model, ids: model.selection.count > 1 && model.selection.contains(asset.id) ? model.selection : [asset.id])
-                        VStack(alignment: .leading, spacing: 8) {
-                            if let record = model.record(asset.id) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: model.availability[asset.id] == .available ? "checkmark.circle" : "exclamationmark.circle")
-                                    Text(asset.url.lastPathComponent).lineLimit(2)
-                                }.font(.caption).foregroundStyle(.secondary)
-                                if let width = record.width, let height = record.height {
-                                    Text("\(Int(width))×\(Int(height))" + (record.duration.map { String(format: " · %.1f 秒", $0) } ?? "")).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Text(asset.url.path).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
-                                if model.availability[asset.id] != .available {
-                                    Text(model.availability[asset.id]?.rawValue ?? "失联").font(.caption).foregroundStyle(.secondary)
-                                    Button("重新关联文件") { model.relink(record) }
-                                } else {
-                                    Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([asset.url]) }
-                                }
-                            }
-                        }
-                    }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                    TagEditor(model: model, ids: model.selection.count > 1 && model.selection.contains(asset.id) ? model.selection : [asset.id])
+                        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else if !model.selection.isEmpty {
                 ScrollView { TagEditor(model: model, ids: model.selection).padding(16) }

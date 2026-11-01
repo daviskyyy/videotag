@@ -7,6 +7,7 @@ struct TagInput: View {
     var recent: [String] = []
     var excluded: Set<String> = []
     var allowsCreation = true
+    var showsHint = true
     let submit: (String) -> Bool
     @State private var validation = ""
 
@@ -14,9 +15,11 @@ struct TagInput: View {
         VStack(alignment: .leading, spacing: 4) {
             NativeTagInput(text: $text, validation: $validation, suggestions: suggestions, recent: recent,
                            excluded: excluded, allowsCreation: allowsCreation, submit: submit).frame(height: 28)
-            Text(validation.isEmpty ? "输入 # 选择或新建标签 · ↑↓ 选择 · 回车确认" : validation)
-                .font(.caption2).foregroundStyle(validation.isEmpty ? Color.secondary : Color.orange)
-                .fixedSize(horizontal: false, vertical: true)
+            if showsHint {
+                Text(validation.isEmpty ? "输入 # 选择或新建标签 · ↑↓ 选择 · 回车确认" : validation)
+                    .font(.caption2).foregroundStyle(validation.isEmpty ? Color.secondary : Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
@@ -37,6 +40,7 @@ struct NativeTagInput: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.parent = self
         field.isEnabled = enabled
+        field.toolTip = validation.isEmpty ? nil : validation
         guard (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
         if field.stringValue != text { field.stringValue = text }
         // Do not publish SwiftUI validation state during a view update.
@@ -49,6 +53,7 @@ struct NativeTagInput: NSViewRepresentable {
         private(set) var state = TagCompletionState()
         private weak var field: CompletionTextField?
         private var panel: CompletionPanel?
+        private var candidateList: TagCandidateListView?
         private var table: NSTableView?
         private var clickMonitor: Any?
         private var windowObservers: [NSObjectProtocol] = []
@@ -59,18 +64,18 @@ struct NativeTagInput: NSViewRepresentable {
             let field = CompletionTextField()
             field.placeholderString = "输入 # 选择或新建标签"
             field.font = .systemFont(ofSize: 13)
-            field.focusRingType = .default
+            field.focusRingType = .none
             field.delegate = self
             field.stringValue = parent.text
             field.setAccessibilityLabel("输入 # 选择或新建标签")
-            field.clicked = { [weak self] in self?.refresh(reopen: true) }
-            field.detached = { [weak self] in self?.dismiss() }
+            field.clicked = { [weak self] in self?.watchEditingClicks(); self?.refresh(reopen: true) }
+            field.detached = { [weak self] in self?.finishEditing() }
             self.field = field
             return field
         }
 
-        func controlTextDidBeginEditing(_ obj: Notification) { refresh(reopen: true) }
-        func controlTextDidEndEditing(_ obj: Notification) { dismiss() }
+        func controlTextDidBeginEditing(_ obj: Notification) { watchEditingClicks(); refresh(reopen: true) }
+        func controlTextDidEndEditing(_ obj: Notification) { finishEditing() }
         func controlTextDidChange(_ obj: Notification) {
             guard let field else { return }
             parent.text = field.stringValue
@@ -133,52 +138,32 @@ struct NativeTagInput: NSViewRepresentable {
                 panel.isReleasedWhenClosed = false; panel.hidesOnDeactivate = true
                 panel.collectionBehavior = [.transient, .fullScreenAuxiliary]
                 panel.hasShadow = true; panel.isOpaque = false; panel.backgroundColor = .clear
-                let scroll = NSScrollView()
-                scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
-                scroll.drawsBackground = true; scroll.backgroundColor = .controlBackgroundColor
-                scroll.wantsLayer = true; scroll.layer?.cornerRadius = 8; scroll.layer?.masksToBounds = true
-                let table = NSTableView()
-                let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("tag"))
-                table.addTableColumn(column); table.headerView = nil
-                table.autoresizingMask = [.width]; table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
-                table.rowHeight = 30; table.intercellSpacing = .zero; table.backgroundColor = .controlBackgroundColor
+                let list = TagCandidateListView()
+                let table = list.table
                 table.allowsEmptySelection = false; table.allowsMultipleSelection = false
                 table.dataSource = self; table.delegate = self; table.target = self; table.action = #selector(clickedCandidate)
                 table.setAccessibilityLabel("标签候选，使用上下键选择，回车或 Tab 确认")
-                scroll.documentView = table; panel.contentView = scroll
-                self.panel = panel; self.table = table
+                panel.contentView = list
+                self.panel = panel; self.table = table; candidateList = list
             }
-            guard let panel, let table else { return }
+            guard let panel, let table, let candidateList else { return }
             selecting = true; table.reloadData(); selecting = false
             let screen = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? window.frame
             let anchor = window.convertToScreen(field.convert(field.bounds, to: nil))
             let width = min(max(260, anchor.width), min(420, screen.width - 20))
-            let height = min(CGFloat(state.items.count) * 30, 240)
+            let height = candidateList.preferredHeight()
             var y = anchor.minY - height - 6
             if y < screen.minY + 10 { y = min(anchor.maxY + 6, screen.maxY - height - 10) }
             let x = max(screen.minX + 10, min(anchor.minX, screen.maxX - width - 10))
             panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
-            table.setFrameSize(NSSize(width: width, height: CGFloat(state.items.count) * 30))
-            table.tableColumns.first?.width = width
-            table.sizeLastColumnToFit(); syncSelection()
+            candidateList.needsLayout = true; candidateList.layoutSubtreeIfNeeded(); syncSelection()
             if panel.parent !== window {
                 panel.parent?.removeChildWindow(panel)
                 panel.level = window.level; window.addChildWindow(panel, ordered: .above)
             }
             // Non-activating child panel leaves the field editor as first responder.
             panel.orderFront(nil)
-            if clickMonitor == nil {
-                clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-                    guard let self else { return event }
-                    if event.window !== self.panel {
-                        let insideField: Bool
-                        if let field = self.field {
-                            insideField = event.window === field.window && field.bounds.contains(field.convert(event.locationInWindow, from: nil))
-                        } else { insideField = false }
-                        if !insideField { self.dismiss() }
-                    }
-                    return event
-                }
+            if windowObservers.isEmpty {
                 for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification, NSWindow.didResignKeyNotification, NSWindow.willCloseNotification] {
                     windowObservers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in self?.dismiss() })
                 }
@@ -188,6 +173,28 @@ struct NativeTagInput: NSViewRepresentable {
                     windowObservers.append(NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main) { [weak self] _ in self?.dismiss() })
                 }
             }
+        }
+
+        // Watch from the start of editing, even when the text is empty or the
+        // candidate panel is closed. Clicking blank SwiftUI space otherwise
+        // leaves the native field editor (and its focus appearance) active.
+        private func watchEditingClicks() {
+            guard clickMonitor == nil else { return }
+            clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                self?.handleEditingClick(event)
+                return event
+            }
+        }
+        func handleEditingClick(_ event: NSEvent) {
+            guard let field, let window = field.window else { return }
+            if let panel, panel.isVisible, event.window === panel { return }
+            if event.window === window, field.bounds.contains(field.convert(event.locationInWindow, from: nil)) { return }
+            if field.currentEditor() != nil { window.makeFirstResponder(nil) }
+            finishEditing()
+        }
+        private func finishEditing() {
+            dismiss()
+            if let monitor = clickMonitor { NSEvent.removeMonitor(monitor); clickMonitor = nil }
         }
 
         private func syncSelection() {
@@ -222,14 +229,53 @@ struct NativeTagInput: NSViewRepresentable {
         func dismiss() { state.dismiss(); hidePanel() }
         private func hidePanel() {
             if let panel { panel.orderOut(nil); panel.parent?.removeChildWindow(panel) }
-            if let monitor = clickMonitor { NSEvent.removeMonitor(monitor); clickMonitor = nil }
             for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }; windowObservers = []
             field?.setAccessibilityHelp(nil)
         }
         func teardown() {
-            dismiss(); field?.delegate = nil; field?.clicked = nil; field?.detached = nil
-            table?.delegate = nil; table?.dataSource = nil; panel = nil; table = nil
+            finishEditing(); field?.delegate = nil; field?.clicked = nil; field?.detached = nil
+            table?.delegate = nil; table?.dataSource = nil; panel = nil; table = nil; candidateList = nil
         }
+    }
+}
+
+// Explicit table style and padding avoid automatic source-list insets and
+// rounded-corner clipping. Measure native row geometry instead of assuming
+// that rowCount * rowHeight equals the visible scroll viewport.
+final class TagCandidateListView: NSView {
+    let table = NSTableView()
+    let scroll = NSScrollView()
+    private let padding: CGFloat = 6
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true; layer?.cornerRadius = 8; layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
+        scroll.borderType = .noBorder; scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsetsZero; scroll.drawsBackground = true
+        scroll.backgroundColor = .controlBackgroundColor
+        table.style = .plain; table.rowSizeStyle = .custom
+        table.usesAutomaticRowHeights = false; table.rowHeight = 30
+        table.intercellSpacing = .zero; table.headerView = nil
+        table.backgroundColor = .controlBackgroundColor
+        table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("tag")))
+        scroll.documentView = table; addSubview(scroll)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    func preferredHeight(maxVisibleRows: Int = 8) -> CGFloat {
+        let last = min(table.numberOfRows, maxVisibleRows) - 1
+        return (last >= 0 ? table.rect(ofRow: last).maxY : 0) + padding * 2
+    }
+    override func layout() {
+        super.layout()
+        scroll.frame = bounds.insetBy(dx: padding, dy: padding)
+        scroll.tile()
+        let last = table.numberOfRows - 1
+        let contentHeight = last >= 0 ? table.rect(ofRow: last).maxY : 0
+        table.setFrameSize(NSSize(width: scroll.contentSize.width, height: max(scroll.contentSize.height, contentHeight)))
+        table.sizeLastColumnToFit()
     }
 }
 
