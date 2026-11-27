@@ -145,11 +145,12 @@ struct NativeAssetGrid: NSViewRepresentable {
         coordinator.syncing = true
         defer { coordinator.syncing = false }
         let ids = model.assets.map(\.id)
-        if let layout = collection.collectionViewLayout as? NSCollectionViewFlowLayout {
-            let size = NSSize(width: model.cellWidth, height: model.cellWidth + 64)
-            if layout.itemSize != size { layout.itemSize = size; layout.invalidateLayout() }
-        }
+        // Card heights follow every tag; rebuild only when tags or size change.
+        let tagLists = model.assets.map { model.tags(for: $0.id) }
+        let geometryChanged = coordinator.tagLists != tagLists || coordinator.cellWidth != CGFloat(model.cellWidth)
+        if geometryChanged { coordinator.tagLists = tagLists; coordinator.cellWidth = CGFloat(model.cellWidth); coordinator.heightCache = nil }
         if coordinator.ids != ids { coordinator.ids = ids; collection.reloadData() }
+        else if geometryChanged { collection.collectionViewLayout?.invalidateLayout() }
         // Updating visible items preserves selection and avoids a reload per thumbnail.
         for item in collection.visibleItems() {
             if let index = collection.indexPath(for: item)?.item, model.assets.indices.contains(index) {
@@ -166,10 +167,25 @@ struct NativeAssetGrid: NSViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, NSCollectionViewDataSource, NSCollectionViewDelegate {
+    final class Coordinator: NSObject, NSCollectionViewDataSource, NSCollectionViewDelegateFlowLayout {
         var model: LibraryModel
         weak var collection: MarqueeCollectionView?
         var ids: [String] = []
+        var tagLists: [[String]] = []
+        var cellWidth: CGFloat = 180
+        var heightCache: (width: CGFloat, heights: [CGFloat])?
+        func collectionView(_ collectionView: NSCollectionView, layout collectionViewLayout: NSCollectionViewLayout, sizeForItemAt indexPath: IndexPath) -> NSSize {
+            let width = collectionView.bounds.width
+            if heightCache?.width != width || heightCache?.heights.count != tagLists.count {
+                let flow = collectionViewLayout as? NSCollectionViewFlowLayout
+                let columns = CardLayout.columns(collectionWidth: width, cellWidth: cellWidth, spacing: flow?.minimumInteritemSpacing ?? 14,
+                                                 horizontalInsets: (flow?.sectionInset.left ?? 18) + (flow?.sectionInset.right ?? 18))
+                heightCache = (width, CardLayout.itemHeights(tagLists, cellWidth: cellWidth, columns: columns))
+            }
+            let heights = heightCache!.heights
+            let height = heights.indices.contains(indexPath.item) ? heights[indexPath.item] : CardLayout.cardHeight(width: cellWidth, tags: [])
+            return NSSize(width: cellWidth, height: height)
+        }
         var syncing = false
         var revealToken: UUID?
         private var delivery: PreparedDelivery?

@@ -13,7 +13,8 @@ struct ClipDraft { var start: Double; var end: Double }
 final class LibraryModel: ObservableObject {
     private static let openModels = NSHashTable<LibraryModel>.weakObjects()
     @Published var assets: [LibraryAsset] = []
-    @Published var records: [MediaRecord] = []
+    @Published var records: [MediaRecord] = [] { didSet { recordIndex = Dictionary(records.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first }) } }
+    private var recordIndex: [String: Int] = [:]
     @Published var tagPaths: [String] = []
     @Published private(set) var recentTagPaths: [String] = []
     @Published private(set) var tagTree = TagTree()
@@ -52,6 +53,15 @@ final class LibraryModel: ObservableObject {
     @Published private(set) var lastTagRename: TagRenameEvent?
     @Published var section: LibrarySection = .all { didSet { applyFilters() } }
     @Published var query = LibraryQuery() { didSet { applyFilters() } }
+    @Published var sort = LibrarySort() {
+        didSet {
+            guard sort != oldValue else { return }
+            sort.save(sortDefaults); applyFilters()
+            // Keep the same UUIDs selected and bring the previewed one back into view.
+            if let id = previewID ?? assets.first(where: { selection.contains($0.id) })?.id { gridReveal = AssetRevealRequest(assetID: id) }
+        }
+    }
+    private let sortDefaults: UserDefaults?
     let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies", isDirectory: true)
     let isDiscovery: Bool
     let store: LibraryStore?
@@ -105,8 +115,11 @@ final class LibraryModel: ObservableObject {
     var selectedRecords: [MediaRecord] { records.filter { selection.contains($0.id) } }
     var selectedTags: [String] { Array(Set(selectedRecords.flatMap(\.tags))).sorted() }
 
-    init(discovery: Bool = false, store: LibraryStore? = nil, sidebarDefaults: UserDefaults? = nil) {
+    init(discovery: Bool = false, store: LibraryStore? = nil, sidebarDefaults: UserDefaults? = nil, sortDefaults: UserDefaults? = nil) {
         isDiscovery = discovery
+        let sortStore = sortDefaults ?? (store == nil && !discovery ? UserDefaults.standard : nil)
+        self.sortDefaults = sortStore
+        sort = LibrarySort.load(sortStore)
         tagHistory = TagUsageHistory(defaults: store == nil && !discovery ? .standard : nil)
         recentTagPaths = tagHistory.paths
         tagExpansion = TagTreeExpansion(defaults: sidebarDefaults ?? (store == nil && !discovery ? .standard : nil))
@@ -123,7 +136,7 @@ final class LibraryModel: ObservableObject {
         guard !isDiscovery, !suppressTagFilters else { return }
         let batchIDs: Set<String>
         if case .batch(let id) = section { batchIDs = (try? store?.importBatchIDs(id)) ?? [] } else { batchIDs = [] }
-        assets = records.filter { record in
+        assets = sort.sorted(records.filter { record in
             switch section {
             case .untagged: if !record.tags.isEmpty { return false }
             case .tag(let path): if !record.tags.contains(where: { TagPath.includes(path, $0) }) { return false }
@@ -131,11 +144,14 @@ final class LibraryModel: ObservableObject {
             case .all: break
             }
             return query.matches(record, availability: availability[record.id] ?? .missing)
-        }.map(\.asset)
+        }).map(\.asset)
         selection.formIntersection(Set(assets.map(\.id)))
         if let id = previewID, !assets.contains(where: { $0.id == id }) { previewID = nil }
     }
-    func record(_ id: String) -> MediaRecord? { records.first { $0.id == id } }
+    func record(_ id: String) -> MediaRecord? {
+        guard let index = recordIndex[id], records.indices.contains(index), records[index].id == id else { return nil }
+        return records[index]
+    }
     func showTag(_ tag: String, revealInSidebar: Bool = true) {
         guard tagTree.nodes[tag] != nil else { return }
         if revealInSidebar {

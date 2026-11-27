@@ -10,15 +10,16 @@ struct TagChip: View {
     @State private var hovered = false
     var body: some View {
         HStack(spacing: 4) {
-            Button(action: action) { Text("# " + text).lineLimit(1) }
+            Button(action: action) { Text("# " + text).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true) }
                 .buttonStyle(.plain)
             if let onRemove {
                 Button(action: onRemove) { Image(systemName: "xmark").font(.system(size: 9)).frame(width: 20, height: 20).contentShape(Rectangle()) }
                     .buttonStyle(.plain).help("移除标签，保留文件").accessibilityLabel("移除标签 \(text)")
             }
-        }.font(.callout).padding(.horizontal, 9).padding(.vertical, 5)
-            .foregroundStyle(hovered || selected ? VideotagPalette.hover : Color.secondary)
-            .background(RoundedRectangle(cornerRadius: 5).fill(selected ? VideotagPalette.accent.opacity(0.18) : hovered ? VideotagPalette.soft : .clear))
+        }.font(.system(size: TagStyle.fontSize)).padding(.horizontal, TagStyle.horizontalPadding).padding(.vertical, TagStyle.verticalPadding)
+            .foregroundStyle(hovered ? Color.white : selected ? VideotagPalette.hover : Color.secondary)
+            .background(RoundedRectangle(cornerRadius: TagStyle.cornerRadius).fill(hovered ? VideotagPalette.tagHoverFill : selected ? VideotagPalette.accent.opacity(0.18) : Color.primary.opacity(0.06)))
+            .animation(TagStyle.reduceMotion ? nil : .easeOut(duration: TagStyle.hoverDuration), value: hovered)
             .onHover { hovered = $0 }.help(text)
     }
 }
@@ -243,6 +244,22 @@ struct LibraryPreview: View {
     }
 }
 
+struct SortMenu: View {
+    @ObservedObject var model: LibraryModel
+    var body: some View {
+        Menu {
+            Picker("排序方式", selection: $model.sort.key) { ForEach(SortKey.allCases, id: \.self) { Text($0.rawValue).tag($0) } }.pickerStyle(.inline)
+            Picker("方向", selection: $model.sort.ascending) {
+                Text(model.sort.key.ascendingLabel).tag(true)
+                Text(model.sort.key.descendingLabel).tag(false)
+            }.pickerStyle(.inline)
+            if model.sort.key == .duration { Text("图片和未知时长排在最后").font(.caption) }
+        } label: {
+            Label(model.sort.key.rawValue, systemImage: model.sort.ascending ? "arrow.up" : "arrow.down").labelStyle(.titleAndIcon)
+        }.menuStyle(.borderlessButton).fixedSize().help("排序：\(model.sort.key.rawValue) · \(model.sort.ascending ? model.sort.key.ascendingLabel : model.sort.key.descendingLabel)")
+    }
+}
+
 struct FilterPanel: View {
     @ObservedObject var model: LibraryModel
     var body: some View {
@@ -312,6 +329,7 @@ struct LibraryView: View {
                         }.buttonStyle(.plain).help("筛选").popover(isPresented: $filterOpen) { FilterPanel(model: model) }
                     }.padding(10).frame(maxWidth: 350).background(Color.gray.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
                     Spacer(minLength: 8)
+                    SortMenu(model: model)
                     Slider(value: $model.cellWidth, in: 140...230).frame(width: 90).help("缩略图大小")
                     Button { model.reload() } label: { Image(systemName: "arrow.clockwise") }.disabled(model.loading).help("刷新")
                 }.padding(.horizontal, 18).padding(.bottom, 10)

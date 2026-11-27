@@ -74,3 +74,4 @@
 !/app/Tools/test-tag-changes.sh
 !/app/Tools/test-clip-save.sh
 !/app/Tools/test-segments.sh
+!/app/Tools/test-grid-sort.sh

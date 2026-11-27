@@ -59,17 +59,19 @@ final class CardMediaSurface: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+// Draws its own wrapped text so long tags show in full; hover only changes
+// colors, never the frame, so the card layout does not move.
 final class HoverTagButton: NSButton {
     private var tracking: NSTrackingArea?
-    private var hovered = false
+    private(set) var hovered = false
     var perform: (() -> Void)?
     init(_ title: String, action: @escaping () -> Void) {
         super.init(frame: .zero)
         self.title = title; perform = action; target = self; self.action = #selector(activate)
-        isBordered = false; font = .systemFont(ofSize: 12); alignment = .left
-        cell?.lineBreakMode = .byTruncatingTail
-        wantsLayer = true; layer?.cornerRadius = 11.5
-        updateAppearance()
+        isBordered = false; font = TagStyle.font
+        wantsLayer = true; layer?.cornerRadius = TagStyle.cornerRadius
+        setAccessibilityLabel(title)
+        updateAppearance(animated: false)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     @objc private func activate() { perform?() }
@@ -79,11 +81,26 @@ final class HoverTagButton: NSButton {
         tracking = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
         addTrackingArea(tracking!)
     }
-    override func mouseEntered(with event: NSEvent) { hovered = true; updateAppearance() }
-    override func mouseExited(with event: NSEvent) { hovered = false; updateAppearance() }
-    private func updateAppearance() {
-        contentTintColor = hovered ? sage : .secondaryLabelColor
-        layer?.backgroundColor = (hovered ? sage.withAlphaComponent(0.13) : NSColor.clear).cgColor
+    override func mouseEntered(with event: NSEvent) { hovered = true; updateAppearance(animated: true) }
+    override func mouseExited(with event: NSEvent) { hovered = false; updateAppearance(animated: true) }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); updateAppearance(animated: false) }
+    override func draw(_ dirtyRect: NSRect) {
+        let color = hovered ? TagStyle.hoverText : (isHighlighted ? TagStyle.hoverFill : NSColor.secondaryLabelColor)
+        let rect = bounds.insetBy(dx: TagStyle.horizontalPadding, dy: TagStyle.verticalPadding)
+        NSAttributedString(string: title, attributes: TagStyle.attributes(color: color))
+            .draw(with: rect, options: [.usesLineFragmentOrigin, .usesFontLeading])
+    }
+    private func updateAppearance(animated: Bool) {
+        var fill: CGColor = NSColor.clear.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            fill = (self.hovered ? TagStyle.hoverFill : TagStyle.restingFill).cgColor
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = animated && !TagStyle.reduceMotion ? TagStyle.hoverDuration : 0
+            context.allowsImplicitAnimation = animated
+            layer?.backgroundColor = fill
+        }
+        needsDisplay = true
     }
 }
 
@@ -151,39 +168,29 @@ final class MediaCardView: NSView {
     override func mouseExited(with event: NSEvent) { hovered = false; updatePlayButton() }
     override func layout() {
         super.layout()
-        let box = NSRect(x: 9, y: 9, width: max(1, bounds.width-18), height: max(1, bounds.height-68))
+        let box = CardLayout.mediaBox(width: bounds.width)
         let size = picture?.size ?? NSSize(width: 1, height: 1)
         let factor = min(box.width / max(1, size.width), box.height / max(1, size.height))
         let width = placeholder ? min(60, box.width) : size.width * factor
         let height = placeholder ? min(60, box.height) : size.height * factor
         imageRect = NSRect(x: box.midX-width/2, y: box.midY-height/2, width: width, height: height)
         mediaSurface.frame = imageRect
-        filename.frame = NSRect(x: 7, y: bounds.height-51, width: bounds.width-14, height: 18)
+        filename.frame = CardLayout.filenameFrame(width: bounds.width)
         play.frame = NSRect(x: imageRect.midX-21, y: imageRect.midY-21, width: 42, height: 42)
         layoutTags()
     }
+    // All tags, wrapped onto as many lines as needed; the grid reserves the height.
     private func layoutTags() {
-        guard laidOutTagWidth != bounds.width else { return }; laidOutTagWidth = bounds.width
+        guard laidOutTagWidth != bounds.width || tagButtons.count != displayedTags.count else { return }
+        laidOutTagWidth = bounds.width
         for button in tagButtons { button.removeFromSuperview() }; tagButtons = []
-        var x: CGFloat = 7
-        for (index, tag) in displayedTags.enumerated() {
-            let remaining = displayedTags.count-index-1
-            let reserve: CGFloat = remaining > 0 ? 36 : 0
-            let natural = ("# " + tag as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12)]).width + 14
-            if index > 0 && (index >= 2 || x+natural+reserve > bounds.width-7) { addMore(displayedTags.count-index, x: x); break }
-            let width = min(natural, max(20, bounds.width-14-x-reserve))
-            let button = HoverTagButton("# " + tag) { [weak self] in self?.model?.showTag(tag) }
-            button.toolTip = tag; button.frame = NSRect(x: x, y: bounds.height-28, width: width, height: 23)
-            addSubview(button); tagButtons.append(button); x += width+4
+        let top = bounds.width + CardLayout.tagTopOffset
+        let frames = CardLayout.tagFrames(displayedTags, width: bounds.width).frames
+        for (tag, frame) in zip(displayedTags, frames) {
+            let button = HoverTagButton(CardLayout.label(tag)) { [weak self] in self?.model?.showTag(tag) }
+            button.toolTip = tag; button.frame = frame.offsetBy(dx: 0, dy: top)
+            addSubview(button); tagButtons.append(button)
         }
-    }
-    private func addMore(_ count: Int, x: CGFloat) {
-        let button = HoverTagButton("+\(count)") { [weak self] in
-            guard let self, let asset = self.asset else { return }
-            self.model?.selection = [asset.id]; self.model?.previewID = asset.id; self.model?.previewOpen = true
-        }
-        button.frame = NSRect(x: x, y: bounds.height-28, width: max(22, min(34, bounds.width-x-7)), height: 23)
-        button.toolTip = "在预览中查看全部标签"; addSubview(button); tagButtons.append(button)
     }
     // The item root must stay in AppKit's hit chain. Returning nil here makes
     // NSCollectionView lose the item under the pointer during native selection.
