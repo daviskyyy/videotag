@@ -50,9 +50,25 @@ enum MediaEngine {
         return MediaInfo(duration: duration, width: abs(rect.width), height: abs(rect.height), fps: fps, audioTracks: audio.count)
     }
 
-    // Both saving paths use the same exporter and validation. No passthrough claim:
-    // HighestQuality can re-encode; format/HDR support requires separate samples.
+    // Both saving paths use the same exporter and validation. HighestQuality can
+    // re-encode; format/HDR support requires separate samples.
     static func export(_ source: URL, start: Double, end: Double, to destination: URL) async throws -> MediaInfo {
+        try await export(source, start: start, end: end, to: destination, preset: AVAssetExportPresetHighestQuality)
+    }
+    // Segment files for 剪映: copy samples without re-encoding. A start between
+    // keyframes is handled by an edit list, which the target app must honour;
+    // that is validated in 剪映 itself before this becomes the default.
+    static func exportPassthrough(_ source: URL, start: Double, end: Double, to destination: URL) async throws -> MediaInfo {
+        try await export(source, start: start, end: end, to: destination, preset: AVAssetExportPresetPassthrough)
+    }
+    // HighestQuality alone still copies samples for compatible H.264/HEVC sources
+    // (verified: byte-for-byte the same pre-roll as passthrough). A video
+    // composition forces a real decode/encode, so the file starts exactly at the
+    // cut with no edit list for the target app to honour.
+    static func exportReencoded(_ source: URL, start: Double, end: Double, to destination: URL) async throws -> MediaInfo {
+        try await export(source, start: start, end: end, to: destination, preset: AVAssetExportPresetHighestQuality, reencode: true)
+    }
+    static func export(_ source: URL, start: Double, end: Double, to destination: URL, preset: String, reencode: Bool = false) async throws -> MediaInfo {
         let original = try await inspect(source)
         guard start.isFinite, end.isFinite, start >= 0, end <= original.duration + 0.001, end - start >= 0.1 else {
             throw MediaFailure.message("截取范围无效，至少保留 0.1 秒")
@@ -63,10 +79,11 @@ enum MediaEngine {
         }
         let asset = AVURLAsset(url: source)
         let type: AVFileType = destination.pathExtension.lowercased() == "mov" ? .mov : .mp4
-        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality),
+        guard let session = AVAssetExportSession(asset: asset, presetName: preset),
               session.supportedFileTypes.contains(type) else {
             throw MediaFailure.message("此素材暂不能导出为所选格式")
         }
+        if reencode { session.videoComposition = try await AVMutableVideoComposition.videoComposition(withPropertiesOf: asset) }
         session.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 60000), end: CMTime(seconds: end, preferredTimescale: 60000))
         do {
             try await session.export(to: destination, as: type)
