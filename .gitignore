@@ -7,6 +7,12 @@
 !/新对话交接.md
 !/新对话启动提示词.md
 !/核心文件索引.md
+!/接手实现计划.md
+!/CLAUDE.md
+!/agent/
+/agent/*
+!/agent/*.py
+!/agent/README.md
 !/app/
 /app/*
 !/app/README.md
@@ -67,3 +73,4 @@
 
 !/app/Tools/test-tag-changes.sh
 !/app/Tools/test-clip-save.sh
+!/app/Tools/test-segments.sh
