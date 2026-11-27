@@ -45,7 +45,14 @@ final class LibraryModel: ObservableObject {
     @Published var cellWidth = 180.0
     @Published var loading = false
     @Published var mediaBusy = false { didSet { Self.broadcastActivity(except: self) } }
-    @Published var status = ""
+    // Every status message now surfaces as a short toast near the grid.
+    @Published var status = "" { didSet { if !suppressStatusToast, !status.isEmpty { showToast(Toast(message: status)) } } }
+    var suppressStatusToast = false
+    @Published var toast: Toast?
+    var toastTask: Task<Void, Never>?
+    var undoStack: [UndoEntry] = []
+    @Published var recentBatches: [LibraryStore.ImportBatchSummary] = []
+    @Published var recentRemovals: [LibraryStore.RemovalSummary] = []
     @Published var importRunning = false { didSet { Self.broadcastActivity(except: self) } }
     @Published var importStatus = ""
     @Published var importDirectory = ""
@@ -212,6 +219,7 @@ final class LibraryModel: ObservableObject {
         records = try store.records()
         latestBatchID = try store.latestImportBatch()
         canUndoRemoval = try store.latestRemovalOperation() != nil
+        refreshHistory()
         tagPaths = try store.tags()
         tagTree = TagTree(paths: tagPaths, records: records)
         tagExpansion.reconcile(tagTree)
@@ -282,7 +290,8 @@ final class LibraryModel: ObservableObject {
                     }
                     try await refreshSegmentThumbnails()
                     try reloadRecords()
-                    status = "\(records.count) 项已收录 · 原文件保持原名原位"
+                    // Quiet daily safety net for tags and index (no thumbnails, newest 7 kept).
+                    _ = try? store.autoBackupIfNeeded()
                 }
                 loading = false
             } catch {
@@ -308,8 +317,21 @@ final class LibraryModel: ObservableObject {
     func changeTags(ids: Set<String>, add: [String] = [], remove: [String] = []) -> Bool {
         do {
             guard let store, !ids.isEmpty else { return false }
+            // Undo only what actually changed: added where missing, removed where present.
+            let before = Dictionary(uniqueKeysWithValues: ids.map { ($0, Set(tags(for: $0))) })
             try store.editTags(ids: ids, add: add, remove: remove)
-            try reloadRecords(); rememberTagUse(add); status = "标签已保存"
+            try reloadRecords(); rememberTagUse(add)
+            let normalizedAdd = add.compactMap { try? TagPath.normalize($0) }, normalizedRemove = remove.compactMap { try? TagPath.normalize($0) }
+            let added = Dictionary(uniqueKeysWithValues: ids.map { id in (id, normalizedAdd.filter { !(before[id] ?? []).contains($0) }) }).filter { !$0.value.isEmpty }
+            let removed = Dictionary(uniqueKeysWithValues: ids.map { id in (id, normalizedRemove.filter { (before[id] ?? []).contains($0) }) }).filter { !$0.value.isEmpty }
+            guard !added.isEmpty || !removed.isEmpty else { return true }
+            let label = !removed.isEmpty ? "移除标签 #" + normalizedRemove.joined(separator: " #") : "添加标签 #" + normalizedAdd.joined(separator: " #")
+            let message = ids.count > 1 ? "已给 \(ids.count) 项" + (removed.isEmpty ? "添加 #" + normalizedAdd.joined(separator: " #") : "移除 #" + normalizedRemove.joined(separator: " #")) : "已" + label
+            // Adding one tag to one item is routine: keep ⌘Z, skip the toast.
+            notify(message, undoTitle: label, silent: removed.isEmpty && ids.count == 1) {
+                for (id, tags) in added { try store.editTags(ids: [id], remove: tags) }
+                for (id, tags) in removed { try store.editTags(ids: [id], add: tags) }
+            }
             return true
         } catch { self.error = error.localizedDescription; return false }
     }
@@ -380,16 +402,18 @@ final class LibraryModel: ObservableObject {
             lastTagRename = TagRenameEvent(plan: plan)
         }
     }
+    /// No confirmation dialog: the toast and ⌘Z bring back the tags and every link.
     func deleteTag(_ tag: String) {
-        let alert = NSAlert()
-        alert.messageText = "删除「\(tag)」及其子标签？"
-        alert.informativeText = "只移除标签，不删除素材或磁盘原文件。"
-        alert.addButton(withTitle: "删除标签"); alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard let store else { return }
         do {
-            try store?.deleteTag(tag)
+            let snapshot = try store.tagSnapshot(tag)
+            try store.deleteTag(tag)
             if case .tag(let selected) = section, TagPath.includes(tag, selected) { section = .all }
             try reloadRecords()
+            let detail = snapshot.assetCount + snapshot.segmentCount == 0 ? "" : "，从 \(snapshot.assetCount) 项素材" + (snapshot.segmentCount > 0 ? "和 \(snapshot.segmentCount) 个片段" : "") + "上移除"
+            notify("已删除 #\(tag)" + (snapshot.paths.count > 1 ? " 及 \(snapshot.paths.count - 1) 个子标签" : "") + detail, undoTitle: "删除标签 #" + tag) {
+                try store.restoreTagSnapshot(snapshot)
+            }
         } catch { self.error = error.localizedDescription }
     }
     func relink(_ record: MediaRecord) {

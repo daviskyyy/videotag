@@ -417,6 +417,93 @@ final class LibraryStore {
             }
         }
     }
+    /// Everything a tag deletion removes, so the deletion can be undone exactly.
+    struct TagSnapshot: Equatable {
+        let paths: [String]
+        let assetLinks: [[String]]
+        let segmentLinks: [[String]]
+        var assetCount: Int { Set(assetLinks.map { $0[0] }).count }
+        var segmentCount: Int { Set(segmentLinks.map { $0[0] }).count }
+    }
+    func tagSnapshot(_ input: String) throws -> TagSnapshot {
+        let tag = try TagPath.normalize(input)
+        let paths = try tags().filter { TagPath.includes(tag, $0) }
+        var assets: [[String]] = [], segments: [[String]] = []
+        for path in paths {
+            try rows("SELECT asset_id FROM asset_tags WHERE tag_path=?", [.text(path)]) { assets.append([string($0, 0), path]) }
+            try rows("SELECT segment_id FROM segment_tags WHERE tag_path=?", [.text(path)]) { segments.append([string($0, 0), path]) }
+        }
+        return TagSnapshot(paths: paths, assetLinks: assets, segmentLinks: segments)
+    }
+    /// Re-creates deleted tags and their links; items removed meanwhile are skipped.
+    func restoreTagSnapshot(_ snapshot: TagSnapshot) throws {
+        try transaction {
+            for path in snapshot.paths { try ensureTag(path) }
+            for link in snapshot.assetLinks {
+                try execute("INSERT OR IGNORE INTO asset_tags SELECT ?,? WHERE EXISTS(SELECT 1 FROM assets WHERE id=?)", [.text(link[0]), .text(link[1]), .text(link[0])])
+            }
+            for link in snapshot.segmentLinks {
+                try execute("INSERT OR IGNORE INTO segment_tags SELECT ?,? WHERE EXISTS(SELECT 1 FROM segments WHERE id=?)", [.text(link[0]), .text(link[1]), .text(link[0])])
+            }
+        }
+    }
+    /// Undo for deleteSegments: same ids, ranges, names and tags. Parents that are
+    /// gone by now are skipped.
+    @discardableResult
+    func restoreSegments(_ segments: [Segment]) throws -> Int {
+        var restored = 0
+        try transaction {
+            for segment in segments {
+                var parent = false
+                try rows("SELECT 1 FROM assets WHERE id=?", [.text(segment.assetID)]) { _ in parent = true }
+                guard parent else { continue }
+                try insertSegments([segment], assetID: segment.assetID); restored += 1
+            }
+        }
+        return restored
+    }
+
+    struct ImportBatchSummary: Identifiable, Equatable { let id: String; let createdAt: Date; let count: Int }
+    /// Batches that still have assets in the library, newest first.
+    func recentImportBatches(limit: Int = 5) throws -> [ImportBatchSummary] {
+        var result: [ImportBatchSummary] = []
+        try rows("SELECT b.id,b.created_at,count(a.id) FROM import_batches b JOIN import_batch_assets m ON m.batch_id=b.id JOIN assets a ON a.id=m.asset_id GROUP BY b.id ORDER BY b.created_at DESC LIMIT ?", [.int(Int64(limit))]) { stmt in
+            result.append(ImportBatchSummary(id: string(stmt, 0), createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1)), count: Int(sqlite3_column_int(stmt, 2))))
+        }
+        return result
+    }
+    struct RemovalSummary: Identifiable, Equatable { let id: String; let removedAt: Date; let names: [String] }
+    func recentRemovals(limit: Int = 20) throws -> [RemovalSummary] {
+        var result: [RemovalSummary] = []
+        var operations: [(String, Double)] = []
+        try rows("SELECT operation_id,max(removed_at) m FROM removed_records GROUP BY operation_id ORDER BY m DESC LIMIT ?", [.int(Int64(limit))]) { operations.append((string($0, 0), sqlite3_column_double($0, 1))) }
+        for (operation, date) in operations {
+            var names: [String] = []
+            try rows("SELECT record FROM removed_records WHERE operation_id=?", [.text(operation)]) { stmt in
+                if let bytes = sqlite3_column_blob(stmt, 0),
+                   let record = try? JSONDecoder().decode(MediaRecord.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))) {
+                    names.append(URL(fileURLWithPath: record.path).lastPathComponent)
+                }
+            }
+            result.append(RemovalSummary(id: operation, removedAt: Date(timeIntervalSince1970: date), names: names))
+        }
+        return result
+    }
+    /// One index backup per day without thumbnails (they regenerate), newest 7 kept.
+    @discardableResult
+    func autoBackupIfNeeded(now: Date = Date(), keep: Int = 7) throws -> URL? {
+        let folder = directory.appendingPathComponent("Backups", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "yyyyMMdd"
+        let target = folder.appendingPathComponent("auto-\(formatter.string(from: now)).videotag")
+        var written: URL?
+        if !FileManager.default.fileExists(atPath: target.path), try !records().isEmpty {
+            try archiveData(includeThumbnails: false).write(to: target, options: .atomic); written = target
+        }
+        let autos = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasPrefix("auto-") && $0.hasSuffix(".videotag") }.sorted()
+        for old in autos.dropLast(keep) { try? FileManager.default.removeItem(at: folder.appendingPathComponent(old)) }
+        return written
+    }
     func deleteTag(_ input: String) throws {
         let tag = try TagPath.normalize(input)
         let targets = try tags().filter { TagPath.includes(tag, $0) }
@@ -663,11 +750,11 @@ final class LibraryStore {
         try execute("INSERT INTO assets VALUES(?,?,?,?,?,?,?,?,?,?,?)", [.text(record.id), .text(record.path), .int(record.isVideo ? 1 : 0), .number(record.collectedAt), record.duration.map(SQLValue.number) ?? .null, record.width.map(SQLValue.number) ?? .null, record.height.map(SQLValue.number) ?? .null, record.sourceModifiedAt.map(SQLValue.number) ?? .null, record.sourceSize.map(SQLValue.int) ?? .null, record.bookmark.map(SQLValue.data) ?? .null, record.volumePath.map(SQLValue.text) ?? .null])
     }
 
-    func archiveData() throws -> Data {
+    func archiveData(includeThumbnails: Bool = true) throws -> Data {
         var records = try records()
         for index in records.indices { records[index].suggestions = try suggestions(assetID: records[index].id) }
         var thumbnails: [String: Data] = [:]
-        for record in records {
+        for record in records where includeThumbnails {
             thumbnails[record.id] = try? Data(contentsOf: thumbnailURL(id: record.id))
             for segment in record.allSegments { thumbnails[segment.id] = try? Data(contentsOf: thumbnailURL(id: segment.id)) }
         }
@@ -725,7 +812,8 @@ final class LibraryStore {
         }
         for id in archive.records.flatMap({ [$0.id] + $0.allSegments.map(\.id) }) {
             if let image = archive.thumbnails[id] { try image.write(to: thumbnailURL(id: id), options: .atomic) }
-            else { try? FileManager.default.removeItem(at: thumbnailURL(id: id)) }
+            // Automatic backups carry no thumbnails: keep the cached ones, they regenerate anyway.
+            else if !archive.thumbnails.isEmpty { try? FileManager.default.removeItem(at: thumbnailURL(id: id)) }
         }
     }
 }

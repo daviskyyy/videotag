@@ -33,6 +33,7 @@ final class MarqueeCollectionView: NSCollectionView {
     }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 51, event.modifierFlags.contains(.command), onRemove != nil { onRemove?(); return }
+        if event.keyCode == 53, !selectionIndexPaths.isEmpty { selectionIndexPaths = []; onSelection?([], nil); return }
         super.keyDown(with: event)
     }
     override func selectAll(_ sender: Any?) {

@@ -3,6 +3,7 @@ import SwiftUI
 // Use one ordered toolbar region with a flexible space, rather than relying
 // on the system's grouping of navigation and primary-action placements.
 struct LibraryWindowToolbar: ToolbarContent {
+    @ObservedObject var model: LibraryModel
     @Binding var navigationOpen: Bool
     @Binding var previewOpen: Bool
     let enabled: Bool
@@ -13,6 +14,9 @@ struct LibraryWindowToolbar: ToolbarContent {
                 navigationButton
             }.sharedBackgroundVisibility(.hidden)
             ToolbarSpacer(.flexible, placement: .automatic)
+            ToolbarItem(id: "library.activity", placement: .automatic) {
+                ActivityButton(model: model)
+            }.sharedBackgroundVisibility(.hidden)
             ToolbarItem(id: "library.preview", placement: .automatic) {
                 previewButton
             }.sharedBackgroundVisibility(.hidden)
@@ -20,6 +24,7 @@ struct LibraryWindowToolbar: ToolbarContent {
             ToolbarItemGroup(placement: .automatic) {
                 navigationButton
                 Spacer()
+                ActivityButton(model: model)
                 previewButton
             }
         }

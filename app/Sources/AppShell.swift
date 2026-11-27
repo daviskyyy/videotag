@@ -12,6 +12,8 @@ struct LibraryActions {
     var refresh: () -> Void
     var backup: () -> Void
     var restore: () -> Void
+    var undoTitle: String?
+    var undo: () -> Void
 }
 private struct LibraryActionsKey: FocusedValueKey { typealias Value = LibraryActions }
 extension FocusedValues {
@@ -40,15 +42,23 @@ struct AppCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("收录素材…") { actions?.collect() }.keyboardShortcut("i").disabled(actions?.canCollect != true)
             Button("选择文件并收录…") { actions?.collectFiles() }.disabled(actions?.canCollect != true)
+            Divider()
+            Button("备份标签和索引…") { actions?.backup() }.disabled(actions == nil)
+            Button("从备份恢复…") { actions?.restore() }.disabled(actions == nil)
+        }
+        // Text fields keep their own typing undo; elsewhere ⌘Z undoes the last library action.
+        CommandGroup(replacing: .undoRedo) {
+            Button(actions?.undoTitle.map { "撤销" + $0 } ?? "撤销") {
+                if NSApp.keyWindow?.firstResponder is NSText { NSApp.sendAction(Selector(("undo:")), to: nil, from: nil) }
+                else { actions?.undo() }
+            }.keyboardShortcut("z")
+            Button("重做") { NSApp.sendAction(Selector(("redo:")), to: nil, from: nil) }.keyboardShortcut("z", modifiers: [.command, .shift])
         }
         CommandGroup(after: .textEditing) {
             Button("搜索素材") { actions?.search() }.keyboardShortcut("f").disabled(actions == nil)
         }
         CommandMenu("素材库") {
             Button("刷新素材状态") { actions?.refresh() }.keyboardShortcut("r").disabled(actions == nil)
-            Divider()
-            Button("备份标签和索引…") { actions?.backup() }.disabled(actions == nil)
-            Button("恢复标签和索引…") { actions?.restore() }.disabled(actions == nil)
         }
         CommandGroup(after: .sidebar) {
             Button("切换左侧导航") { actions?.toggleNavigation() }.keyboardShortcut("s", modifiers: [.command, .control]).disabled(actions == nil)
@@ -120,7 +130,7 @@ struct AppSettingsView: View {
                 LabeledContent("标签与索引") { Text("保存在这台 Mac 上") }
                 Text(AppIdentity.dataURL.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 Button("在 Finder 中显示数据文件夹") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: AppIdentity.dataURL.path) }
-                Text("通过「素材库」菜单备份或恢复标签和索引。备份包含缩略图与原路径，不包含原媒体。")
+                Text("每天第一次打开时自动备份标签和索引（保留最近 7 份，在数据文件夹的 Backups 里）。手动备份和恢复在「文件」菜单。备份不包含原视频和图片。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }.formStyle(.grouped).padding(12).frame(width: 540, height: 500)
@@ -135,7 +145,7 @@ struct AppHelpView: View {
             VStack(alignment: .leading, spacing: 20) {
                 Text("Videotag 使用帮助").font(.title2.weight(.semibold))
                 Text("收录 → 打标签 → 搜索 → 截取或拖出").font(.headline)
-                Text("点击「＋ 收录素材」，选择文件夹或扫描这台 Mac。开始后素材直接进入全部素材，可停止、查看本次新增或撤销本次新增。单个文件可从「文件 → 选择文件并收录」添加。仅记录原文件位置。")
+                Text("点击「＋ 收录素材」，选择文件夹或扫描这台 Mac。导入在后台进行，不打断你当前的搜索；进度在右上角的「活动」里，可以随时停止。完成后会弹出提示，可直接查看或撤销这批；左侧「最近导入」里也能随时查看或撤销某一批。单个文件可从「文件 → 选择文件并收录」添加。仅记录原文件位置。")
                 Text("先输入 # 选择或新建标签，多级路径如「#喂奶/冲奶」，父标签包含子标签。左侧三角只展开或收起，点击标签名称筛选素材；展开状态保存在本机。从素材标签跳转会自动展开祖先并定位，右侧只有叉号会移除关联。按 ⌘ 或 ⇧ 多选或从空白处框选，再批量编辑标签；拖动选中卡片可交付原文件。")
                 Text("左侧标签的「··· → 重命名或移动」修改整个标签及子层级，输入新的完整路径可移动位置；同名目标需要确认合并。右侧标签的「··· → 编辑所选素材的标签」只替换带有此标签的已选素材关联。选择候选只预览，点击保存才生效，取消不改数据。")
                 Text("视频悬停显示中央播放按钮，点击可在缩略图里播放；右侧预览也使用中央播放控制。同一时间只播放一条。")
@@ -144,7 +154,7 @@ struct AppHelpView: View {
                 Text("视频截取").font(.headline)
                 Text("点击或拖动轨道中间查看对应时间的画面，不改变截取范围。拖动预览下方轨道的两端，再点击明确标注方式的保存按钮。另存生成新条目并继承标签；修改当前视频会在验证成功后替换原文件，不保留裁前副本。退出应用不保留未保存的截取范围。")
                 Text("移出与撤销").font(.headline)
-                Text("选中素材后点击「移出素材库」或使用右键菜单。原文件保留，可点击底部「撤销移出」恢复。移出的原路径会被自动扫描忽略，主动选择文件或文件夹可以重新收录。撤销本次新增只撤回该批新索引，不影响此前已有素材；也可通过撤销移出恢复。")
+                Text("选中后底部会浮出操作条，移出在「⋯」里，也可以右键或按 ⌘⌫。原文件始终保留。操作后提示条里有「撤销」，也可以按 ⌘Z；更早的移出在右上角「活动 → 最近移出」里逐条恢复。删除标签、删除片段、批量改标签同样可以 ⌘Z 撤销。")
                 Text("数据和备份").font(.headline)
                 Text("标签与索引独立保存。使用「素材库 → 备份标签和索引」创建备份，原媒体需另行备份。失联文件可在预览中重新关联。")
                 Text("常用快捷键").font(.headline)

@@ -104,7 +104,7 @@ struct CollectionSheet: View {
                 }
                 tagContext
             }
-            Text("仅保存索引，不移动或复制原文件。跳过系统、应用包、缓存与照片图库内部。可在主界面停止，或撤销本次新增。").font(.caption).foregroundStyle(.secondary)
+            Text("仅保存索引，不移动或复制原文件。跳过系统、应用包、缓存与照片图库内部。导入在后台进行，可在右上角「活动」里停止，或在左侧「最近导入」里撤销这一批。").font(.caption).foregroundStyle(.secondary)
             HStack { Spacer(); Button("取消") { dismiss() }.keyboardShortcut(.cancelAction) }
         }.padding(26).frame(width: 510).tint(VideotagPalette.accent)
             .onChange(of: parent.lastTagRename) { _, event in
@@ -327,16 +327,20 @@ struct LibraryPreview: View {
             model.markSegment(record, start: start, end: end)
         case .newVideo, .replace:
             if mode == .replace {
+                // Replacing the original is the one irreversible action: always ask.
                 let impact = model.trimImpact(record, start: start, end: end)
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "用选中的 \(Segment.shortDuration(end - start)) 替换原视频文件？"
+                var detail = "「\(record.asset.url.lastPathComponent)」会被直接改写，不保留剪之前的版本，无法撤销。只想留下这一段的话，用「标记为片段」或「保存为新视频」更安全。"
                 if impact.shifted + impact.removed > 0 {
-                    let alert = NSAlert()
-                    alert.messageText = "这条视频有 \(impact.shifted + impact.removed) 个片段"
-                    alert.informativeText = (impact.shifted > 0 ? "\(impact.shifted) 个会跟着剪切移到新的时间位置（超出部分裁掉）。" : "")
-                        + (impact.removed > 0 ? "\(impact.removed) 个完全在保留范围之外，会被删除。" : "")
-                        + "已经生成给剪映的片段文件不受影响。"
-                    alert.addButton(withTitle: "继续修改"); alert.addButton(withTitle: "取消")
-                    guard alert.runModal() == .alertFirstButtonReturn else { return }
+                    detail += "\n\n这条视频有 \(impact.shifted + impact.removed) 个片段：" + (impact.shifted > 0 ? "\(impact.shifted) 个会跟着移到新位置（超出部分裁掉）；" : "")
+                        + (impact.removed > 0 ? "\(impact.removed) 个完全在保留范围之外，会被删除；" : "") + "已经生成给剪映的片段文件不受影响。"
                 }
+                alert.informativeText = detail
+                alert.addButton(withTitle: "替换原视频"); alert.addButton(withTitle: "取消")
+                alert.buttons.first?.hasDestructiveAction = true
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
             }
             saveDraft()
             model.saveClip(record, start: start, end: end, replace: mode == .replace, started: { media.clear() })
@@ -499,7 +503,7 @@ struct LibraryView: View {
             if navOpen { sidebar; Divider() }
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 12) {
-                    Text(model.section.title).font(.title3.weight(.semibold)).lineLimit(1)
+                    Text(model.sectionTitle).font(.title3.weight(.semibold)).lineLimit(1)
                     Text("\(model.assets.count)").foregroundStyle(.secondary)
                     Button { collectOpen = true } label: { Label("收录素材", systemImage: "plus") }.buttonStyle(.borderedProminent).disabled(model.store == nil || model.importRunning)
                     Spacer(minLength: 8)
@@ -521,10 +525,7 @@ struct LibraryView: View {
                 }.padding(.horizontal, 18).padding(.bottom, 10)
                 HStack {
                     SelectAllCheckbox(state: model.selectAllState, enabled: !model.assets.isEmpty) { model.setAllSelected($0) }.frame(width: 58, height: 20)
-                    Button("移出素材库", role: .destructive) { model.removeSelectionFromLibrary() }
-                        .buttonStyle(.plain).foregroundStyle(.red).disabled(model.selection.isEmpty)
-                        .help("保留原文件，可撤销移出")
-                    Text(model.selection.isEmpty ? "\(model.assets.count) 项素材" : "已选 \(model.selection.count) 项").font(.caption).foregroundStyle(.secondary)
+                    Text("\(model.assets.count) 项").font(.caption).foregroundStyle(.secondary)
                     Spacer()
                 }.padding(.horizontal, 18).padding(.vertical, 6)
                 if let result = model.clipSaveResult { ClipSaveResultBanner(model: model, result: result) }
@@ -538,36 +539,20 @@ struct LibraryView: View {
                             }.allowsHitTesting(false)
                         }
                     }
-                Divider()
-                if !model.importStatus.isEmpty || model.canUndoRemoval || model.latestBatchID != nil {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if !model.importStatus.isEmpty {
-                            HStack {
-                                if model.importRunning { ProgressView().controlSize(.small) }
-                                Text(model.importStatus).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                                Spacer()
-                                if model.importRunning { Button("停止") { model.stopImport() } }
+                    // Feedback lives next to the work: selection actions and toasts float over the grid.
+                    .overlay(alignment: .bottom) {
+                        VStack(spacing: 10) {
+                            if let toast = model.toast {
+                                ToastView(toast: toast) { model.toast = nil }
+                                    .transition(.move(edge: .bottom).combined(with: .opacity))
                             }
-                        }
-                        HStack {
-                            if model.latestBatchID != nil {
-                                Button("查看本次新增") { model.showLatestImport() }
-                                Button("撤销本次新增") { model.undoLatestImport() }
+                            if !model.selection.isEmpty, !model.isDiscovery {
+                                SelectionBar(model: model).transition(.move(edge: .bottom).combined(with: .opacity))
                             }
-                            if model.canUndoRemoval { Button("撤销移出") { model.undoRemoval() } }
-                            Spacer()
-                        }.font(.caption)
-                        if model.importRunning, !model.importDirectory.isEmpty {
-                            Text(model.importDirectory).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(model.importDirectory)
-                        }
-                    }.padding(.horizontal, 12).padding(.vertical, 8)
-                    Divider()
-                }
-                HStack {
-                    if model.loading || model.mediaBusy { ProgressView().controlSize(.small) }
-                    Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                    Spacer()
-                }.padding(12)
+                        }.padding(.horizontal, 18).padding(.bottom, 16)
+                            .animation(TagStyle.reduceMotion ? nil : .easeOut(duration: 0.18), value: model.toast?.id)
+                            .animation(TagStyle.reduceMotion ? nil : .easeOut(duration: 0.18), value: model.selection.isEmpty)
+                    }
             }.frame(minWidth: 430)
             if model.previewOpen { Divider(); LibraryPreview(model: model, asset: model.preview) }
             }
@@ -576,7 +561,7 @@ struct LibraryView: View {
             // conditional columns. AppKit owns titlebar dragging and double-clicks.
             .toolbar(removing: .title)
             .toolbar {
-                LibraryWindowToolbar(navigationOpen: $navOpen, previewOpen: $model.previewOpen, enabled: !model.mediaBusy)
+                LibraryWindowToolbar(model: model, navigationOpen: $navOpen, previewOpen: $model.previewOpen, enabled: !model.mediaBusy)
             }
             .focusedSceneValue(\.libraryActions, (model.mediaBusy || collectOpen || model.tagEditRequest != nil) ? nil : LibraryActions(
                 canCollect: model.store != nil && !model.importRunning,
@@ -587,7 +572,9 @@ struct LibraryView: View {
                 togglePreview: { model.previewOpen.toggle() },
                 refresh: { if !model.loading { model.reload() } },
                 backup: { model.exportBackup() },
-                restore: { model.restoreBackup() }
+                restore: { model.restoreBackup() },
+                undoTitle: model.undoTitle,
+                undo: { model.undoLast() }
             ))
             .task { model.reload() }
             .sheet(isPresented: $collectOpen) { CollectionSheet(parent: model) }
@@ -598,6 +585,7 @@ struct LibraryView: View {
         VStack(alignment: .leading, spacing: 12) {
             navRow("全部素材", count: model.records.count, section: .all)
             navRow("待打标签", count: model.untaggedCount, section: .untagged)
+            RecentImportsSection(model: model).padding(.top, 10)
             HStack { Text("标签").font(.caption).foregroundStyle(.secondary); Spacer(); Button { createTagOpen = true } label: { Image(systemName: "plus") }.buttonStyle(.plain) }
                 .padding(.top, 18)
                 .popover(isPresented: $createTagOpen) {
@@ -611,7 +599,6 @@ struct LibraryView: View {
                     }.padding(18)
                 }
             SidebarTagTree(model: model)
-            Menu("备份与恢复") { Button("备份标签和索引…") { model.exportBackup() }; Button("恢复标签和索引…") { model.restoreBackup() } }
         }.padding(16).frame(width: 205).background(Color.gray.opacity(0.045))
     }
     private func navRow(_ name: String, count: Int, section: LibrarySection) -> some View {

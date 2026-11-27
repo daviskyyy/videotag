@@ -10,7 +10,8 @@ extension LibraryModel {
             latestBatchID = batch; importAdded = 0; importExisting = 0; importIgnored = 0; importUnavailable = 0
             importInaccessible = 0
             importRunning = true; importStatus = "正在扫描并收录，可随时停止…"; importDirectory = ""
-            query = LibraryQuery(); section = .all
+            // Importing runs in the background; the user's current search and filters stay.
+            showToast(Toast(message: "开始导入，进度在右上角的活动里，可以继续做别的"))
             let token = UUID(); importGeneration = token
             let receive: @Sendable (DiscoveryProgress) async -> Void = { [weak self] progress in
                 await self?.receiveImport(progress, batch: batch, token: token, tags: tags, respectIgnored: respectIgnored)
@@ -55,6 +56,14 @@ extension LibraryModel {
     private func finishImport(stopped: Bool) {
         importRunning = false; importDirectory = ""
         importStatus = (stopped ? "已停止" : "扫描完成") + " · 新增 \(importAdded) 项 · 已有 \(importExisting) 项 · 已忽略 \(importIgnored) 项 · 未下载或不可用 \(importUnavailable) 项 · 无法读取 \(importInaccessible) 处"
+        if let batch = latestBatchID {
+            let added = importAdded
+            let headline = (stopped ? "导入已停止" : "导入完成") + (added > 0 ? " · 新增 \(added) 项" : " · 没有新素材")
+            showToast(Toast(message: headline, style: .success, actions: added > 0 ? [
+                ToastAction(title: "查看") { [weak self] in self?.query = LibraryQuery(); self?.section = .batch(batch) },
+                ToastAction(title: "撤销…") { [weak self] in self?.undoImport(batch) },
+            ] : []))
+        }
         // Refresh metadata after discovery; the first visible thumbnails load on demand too.
         reload()
     }
@@ -63,26 +72,15 @@ extension LibraryModel {
     }
     func undoLatestImport() {
         stopImport()
-        guard let store, let latestBatchID else { return }
-        do {
-            let ids = try store.importBatchIDs(latestBatchID)
-            _ = try store.removeFromLibrary(ids: ids, ignoreFutureScans: false)
-            try reloadRecords(); reload()
-            importStatus = "已撤销本次新增收录，原文件和此前已有素材保留。"
-        } catch { self.error = error.localizedDescription }
+        guard let latestBatchID else { return }
+        undoImport(latestBatchID, confirm: false)
     }
     func removeSelectionFromLibrary() {
-        guard !mediaBusy, let store, !selection.isEmpty else { return }
+        guard !mediaBusy, store != nil, !selection.isEmpty else { return }
         let segments = selection.filter { segment($0) != nil }
         if !segments.isEmpty { deleteSegments(segments) }
         let wholes = selection.subtracting(segments)
-        guard !wholes.isEmpty else { return }
-        do {
-            let count = wholes.count
-            _ = try store.removeFromLibrary(ids: wholes)
-            selection = []; previewID = nil
-            try reloadRecords(); status = "已移出 \(count) 项，原文件保留；可撤销移出。"
-        } catch { self.error = error.localizedDescription }
+        if !wholes.isEmpty { removeAssets(wholes) }
     }
     func undoRemoval() {
         guard !mediaBusy, let store else { return }

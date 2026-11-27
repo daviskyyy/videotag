@@ -23,7 +23,10 @@ extension LibraryModel {
             clipDrafts.removeValue(forKey: record.id)
             try reloadRecords()
             openSegment(segment.id)
-            status = "已标记片段 \(segment.rangeText)。在右侧用 # 给它加标签；搜索或点标签即可找到"
+            notify("已标记片段 \(segment.rangeText)，可以用 # 给它加标签", undoTitle: "标记片段") { [weak self] in
+                try store.deleteSegments(ids: [segment.id])
+                if self?.previewID == segment.id { self?.previewID = record.id }
+            }
             Task { await refreshThumbnail(segment) }
             return segment
         } catch { self.error = error.localizedDescription; return nil }
@@ -66,7 +69,7 @@ extension LibraryModel {
         do { try store.renameSegment(id: id, label: label); try reloadRecords() }
         catch { self.error = error.localizedDescription }
     }
-    func deleteSegments(_ ids: Set<String>, confirm: Bool = true) {
+    func deleteSegments(_ ids: Set<String>, confirm: Bool = false) {
         let targets = ids.filter { segmentIndex[$0] != nil }
         guard let store, !targets.isEmpty else { return }
         if confirm {
@@ -78,12 +81,16 @@ extension LibraryModel {
         }
         do {
             let parent = targets.first.flatMap { segmentIndex[$0]?.assetID }
+            let snapshot = targets.compactMap { segmentIndex[$0] }
             try store.deleteSegments(ids: targets)
             for id in targets { thumbnails.removeValue(forKey: id) }
             selection.subtract(targets)
             if let id = previewID, targets.contains(id) { previewID = parent }
             try reloadRecords()
-            status = "已删除 \(targets.count) 个片段，原视频不受影响"
+            notify("已删除 \(targets.count) 个片段，原视频和已生成的文件都还在", undoTitle: "删除 \(targets.count) 个片段") { [weak self] in
+                try store.restoreSegments(snapshot)
+                Task { @MainActor in for segment in snapshot { await self?.refreshThumbnail(segment) } }
+            }
         } catch { self.error = error.localizedDescription }
     }
     /// How a 修改当前视频 trim would affect the parent's segments; the UI asks first.
