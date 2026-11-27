@@ -104,9 +104,32 @@ final class HoverTagButton: NSButton {
     }
 }
 
+/// Small pill drawn over the picture (片段 / duration). Never takes clicks.
+final class CardBadge: NSTextField {
+    init(emphasis: Bool) {
+        super.init(frame: .zero)
+        isBordered = false; isEditable = false; isSelectable = false; drawsBackground = false
+        font = .systemFont(ofSize: 10.5, weight: emphasis ? .semibold : .medium)
+        textColor = .white; alignment = .center
+        wantsLayer = true; layer?.cornerRadius = 4
+        layer?.backgroundColor = (emphasis ? TagStyle.hoverFill : NSColor.black.withAlphaComponent(0.55)).cgColor
+        layer?.zPosition = 9
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    func fit(_ text: String) -> NSSize {
+        stringValue = text
+        let size = (text as NSString).size(withAttributes: [.font: font!])
+        return NSSize(width: ceil(size.width) + 10, height: 16)
+    }
+}
+
 final class MediaCardView: NSView {
     override var isFlipped: Bool { true }
     private let filename = NSTextField(labelWithString: "")
+    let segmentBadge = CardBadge(emphasis: true)
+    let durationBadge = CardBadge(emphasis: false)
+    private var boundary: Any?
     let mediaSurface = CardMediaSurface()
     let play = PlayOverlayButton()
     private var tagButtons: [HoverTagButton] = []
@@ -123,6 +146,7 @@ final class MediaCardView: NSView {
     private let playbackID = UUID()
     private(set) var imageRect = NSRect.zero
     private var displayedTags: [String] = []
+    private var durationText: String?
     private var laidOutTagWidth: CGFloat = -1
     var selected = false { didSet { needsDisplay = true } }
 
@@ -131,6 +155,8 @@ final class MediaCardView: NSView {
         filename.font = .systemFont(ofSize: 12, weight: .medium); filename.lineBreakMode = .byTruncatingMiddle
         filename.isSelectable = false
         addSubview(mediaSurface); addSubview(filename)
+        addSubview(segmentBadge, positioned: .above, relativeTo: mediaSurface)
+        addSubview(durationBadge, positioned: .above, relativeTo: mediaSurface)
         play.target = self; play.action = #selector(togglePlayback)
         addSubview(play, positioned: .above, relativeTo: mediaSurface)
         play.layer?.zPosition = 10
@@ -146,8 +172,16 @@ final class MediaCardView: NSView {
         if placeholder { picture = NSImage(systemSymbolName: asset.isVideo ? "video" : "photo", accessibilityDescription: nil) }
         mediaSurface.poster.image = picture
         mediaSurface.layer?.shadowOpacity = placeholder ? 0 : 0.18
-        filename.stringValue = asset.url.lastPathComponent
-        filename.toolTip = asset.url.lastPathComponent
+        if let ref = asset.segment, let segment = model.segment(ref.id) {
+            filename.stringValue = segment.title
+            filename.toolTip = segment.title + " · 来自 " + asset.url.lastPathComponent
+        } else {
+            filename.stringValue = asset.url.lastPathComponent
+            filename.toolTip = asset.url.lastPathComponent
+        }
+        segmentBadge.isHidden = !asset.isSegment
+        if let duration = model.durations[asset.id], asset.isVideo { durationText = Segment.shortDuration(duration) } else { durationText = nil }
+        durationBadge.isHidden = durationText == nil || placeholder
         let tags = model.tags(for: asset.id)
         if displayedTags != tags {
             displayedTags = tags; laidOutTagWidth = -1
@@ -177,6 +211,12 @@ final class MediaCardView: NSView {
         mediaSurface.frame = imageRect
         filename.frame = CardLayout.filenameFrame(width: bounds.width)
         play.frame = NSRect(x: imageRect.midX-21, y: imageRect.midY-21, width: 42, height: 42)
+        let segmentSize = segmentBadge.fit("片段")
+        segmentBadge.frame = NSRect(x: imageRect.minX + 6, y: imageRect.minY + 6, width: segmentSize.width, height: segmentSize.height)
+        if let durationText {
+            let size = durationBadge.fit(durationText)
+            durationBadge.frame = NSRect(x: imageRect.maxX - size.width - 6, y: imageRect.maxY - size.height - 6, width: size.width, height: size.height)
+        }
         layoutTags()
     }
     // All tags, wrapped onto as many lines as needed; the grid reserves the height.
@@ -233,6 +273,13 @@ final class MediaCardView: NSView {
         guard let asset, (try? FileDelivery.prepare([asset])) != nil else { model?.status = "文件暂不可用，请先确认文件位置或下载状态"; return }
         PlaybackFocus.claim(playbackID) { [weak self] in self?.stopPlayback() }
         let player = AVPlayer(url: asset.url); self.player = player
+        if let segment = asset.segment {
+            // A segment card plays only its own range.
+            player.seek(to: CMTime(seconds: segment.start, preferredTimescale: 60000), toleranceBefore: .zero, toleranceAfter: .zero)
+            boundary = player.addBoundaryTimeObserver(forTimes: [NSValue(time: CMTime(seconds: segment.end, preferredTimescale: 60000))], queue: .main) { [weak self] in
+                Task { @MainActor in self?.stopPlayback() }
+            }
+        }
         mediaSurface.poster.isHidden = false
         mediaSurface.video.surface.player = player
         mediaSurface.video.isHidden = false
@@ -259,6 +306,7 @@ final class MediaCardView: NSView {
     }
     func stopPlayback() {
         readyObservation = nil; statusObservation = nil
+        if let boundary, let player { player.removeTimeObserver(boundary) }; boundary = nil
         player?.pause(); player = nil
         mediaSurface.video.surface.player = nil; mediaSurface.video.isHidden = true; mediaSurface.poster.isHidden = false
         if let ended { NotificationCenter.default.removeObserver(ended); self.ended = nil }

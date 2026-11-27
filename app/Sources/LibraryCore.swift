@@ -7,7 +7,10 @@ struct LibraryAsset: Identifiable, Sendable {
     let url: URL
     let isVideo: Bool
     var recordID: String? = nil
-    var id: String { recordID ?? url.path }
+    /// Set for a segment card: `url` stays the parent's original file.
+    var segment: SegmentRef? = nil
+    var id: String { segment?.id ?? recordID ?? url.path }
+    var isSegment: Bool { segment != nil }
 }
 
 enum MediaCatalog {

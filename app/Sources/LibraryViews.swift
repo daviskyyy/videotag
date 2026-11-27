@@ -28,10 +28,11 @@ struct TagEditor: View {
     @ObservedObject var model: LibraryModel
     let ids: Set<String>
     @State private var input = ""
-    var tags: [String] { Array(Set(model.records.filter { ids.contains($0.id) }.flatMap(\.tags))).sorted() }
+    var tags: [String] { Array(Set(ids.flatMap { model.tags(for: $0) })).sorted() }
+    private var isSegments: Bool { !ids.isEmpty && ids.allSatisfy { model.segment($0) != nil } }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(ids.count > 1 ? "标签 · 已选 \(ids.count) 项" : "标签").font(.headline)
+            Text(ids.count > 1 ? "标签 · 已选 \(ids.count) 项" : isSegments ? "片段标签" : "标签").font(.headline)
             TagInput(text: $input, suggestions: model.tagPaths, recent: model.recentTagPaths, excluded: commonTags, showsHint: false) { tag in
                 model.changeTags(ids: ids, add: [tag])
             }.id(ids.sorted().joined(separator: "|"))
@@ -42,9 +43,9 @@ struct TagEditor: View {
         }.onChange(of: ids) { _, _ in input = "" }
     }
     private var commonTags: Set<String> {
-        let records = model.records.filter { ids.contains($0.id) }
-        guard let first = records.first else { return [] }
-        return records.dropFirst().reduce(Set(first.tags)) { $0.intersection($1.tags) }
+        let lists = ids.map { model.tags(for: $0) }
+        guard let first = lists.first else { return [] }
+        return lists.dropFirst().reduce(Set(first)) { $0.intersection($1) }
     }
 }
 
@@ -158,89 +159,274 @@ struct LibraryPreview: View {
     let asset: LibraryAsset?
     @StateObject private var media = ClipModel()
     @State private var loadedID: String?
-    @State private var mode = "保存为新视频"
-    @AppStorage("videotag.saveMode") private var preferredMode = "保存为新视频"
+    @State private var mode = ClipSaveMode.segment
+    @State private var labelDraft = ""
+    @AppStorage("videotag.saveMode") private var preferredMode = ClipSaveMode.segment.rawValue
     @AppStorage("videotag.rememberSaveMode") private var remember = false
+    private var segment: Segment? { asset?.segment.flatMap { model.segment($0.id) } }
+    private var parent: MediaRecord? { asset.flatMap { model.parentRecord($0.id) } }
     private var previewKey: String {
         guard let asset else { return "empty" }
-        return asset.id + "|" + asset.url.path + "|" + (model.availability[asset.id]?.rawValue ?? "") + "|" + model.previewRevision.uuidString
+        let range = segment.map { "\($0.start)-\($0.end)" } ?? ""
+        return asset.id + "|" + asset.url.path + "|" + range + "|" + (model.availability[asset.id]?.rawValue ?? "") + "|" + model.previewRevision.uuidString
+    }
+    private var rangeChanged: Bool {
+        guard let segment, media.url != nil else { return false }
+        return abs(media.start - segment.start) > 0.005 || abs(media.end - segment.end) > 0.005
     }
     var body: some View {
         VStack(spacing: 0) {
             PreviewHeader(model: model, asset: asset)
             if let asset {
                 VStack(spacing: 10) {
-                    PreviewSurface(media: media, image: model.thumbnails[asset.id], isVideo: asset.isVideo)
+                    PreviewSurface(media: media, image: model.thumbnails[asset.id] ?? asset.segment.flatMap { model.thumbnails[$0.assetID] }, isVideo: asset.isVideo)
                     if asset.isVideo {
                         RangeTrack(model: media).disabled(media.url == nil)
-                        HStack {
-                            Spacer()
-                            Text(String(format: "%.2f 秒", media.position)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        if let parent, !parent.allSegments.isEmpty, media.url != nil {
+                            SegmentStrip(segments: parent.allSegments, duration: media.duration, current: segment?.id) { model.openSegment($0) }
                         }
-                        HStack {
-                            if media.dirty, media.url != nil {
-                                Menu {
-                                    Button("保存为新视频") { chooseMode("保存为新视频") }
-                                    Button("修改当前视频") { chooseMode("修改当前视频") }
-                                    Divider()
-                                    Toggle("记住选择", isOn: Binding(get: { remember }, set: { value in
-                                        if value { preferredMode = mode }; remember = value
-                                    }))
-                                } label: { Text("方式") }
-                                Button(mode) { save(asset) }.buttonStyle(.borderedProminent)
-                            }
-                        }.frame(height: 30)
+                        if let segment { segmentControls(segment) } else { wholeControls(asset) }
                     }
                 }.padding(.horizontal, 16).padding(.bottom, 12)
                 Divider()
                 ScrollView {
-                    TagEditor(model: model, ids: model.selection.count > 1 && model.selection.contains(asset.id) ? model.selection : [asset.id])
-                        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let segment, let parent { inheritedTags(segment, parent) }
+                        TagEditor(model: model, ids: model.selection.count > 1 && model.selection.contains(asset.id) ? model.selection : [asset.id])
+                    }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else if !model.selection.isEmpty {
                 ScrollView { TagEditor(model: model, ids: model.selection).padding(16) }
             } else {
-                Spacer(); Text("选择素材查看预览").foregroundStyle(.secondary); Spacer()
+                Spacer()
+                VStack(spacing: 8) {
+                    Image(systemName: "rectangle.on.rectangle.angled").font(.system(size: 28)).foregroundStyle(.tertiary)
+                    Text("选择素材查看预览").foregroundStyle(.secondary)
+                    Text("拖动下方把手选一段，标记为片段，再用 # 给它打标签").font(.caption).foregroundStyle(.tertiary).multilineTextAlignment(.center)
+                }.padding(.horizontal, 30)
+                Spacer()
             }
         }.frame(width: 350).background(.background)
             .task(id: previewKey) {
                 saveDraft(); media.clear(); loadedID = asset?.id
-                mode = remember && preferredMode == "修改当前视频" ? "修改当前视频" : "保存为新视频"
+                mode = remember ? (ClipSaveMode(rawValue: preferredMode) ?? .segment) : .segment
+                labelDraft = segment?.label ?? ""
                 guard let asset, asset.isVideo, model.availability[asset.id] == .available else { return }
                 do {
                     try await media.load(asset.url)
                     try Task.checkCancellation()
-                    if let draft = model.clipDrafts[asset.id], draft.end <= media.duration, draft.end > draft.start {
+                    if let segment = asset.segment.flatMap({ model.segment($0.id) }) {
+                        media.start = min(segment.start, media.duration); media.end = min(segment.end, media.duration)
+                        media.loops = true; media.seek(media.start)
+                    } else if let draft = model.clipDrafts[asset.id], draft.end <= media.duration, draft.end > draft.start {
                         media.start = draft.start; media.end = draft.end; media.seek(draft.start)
                     }
                 } catch { if !Task.isCancelled { model.status = "预览读取失败：\(error.localizedDescription)" } }
             }
             .onDisappear { saveDraft(); media.clear() }
-            .onChange(of: remember) { _, value in
-                mode = value && preferredMode == "修改当前视频" ? "修改当前视频" : "保存为新视频"
-            }
-            .onChange(of: preferredMode) { _, value in
-                mode = remember && value == "修改当前视频" ? "修改当前视频" : "保存为新视频"
-            }
-
+            .onChange(of: remember) { _, value in mode = value ? (ClipSaveMode(rawValue: preferredMode) ?? .segment) : .segment }
     }
-    private func chooseMode(_ value: String) {
+
+    // Whole video: trim, then mark a segment (default) or save a file.
+    @ViewBuilder private func wholeControls(_ asset: LibraryAsset) -> some View {
+        HStack(spacing: 8) {
+            if let parent, !parent.allSegments.isEmpty {
+                Button { model.showSegments(of: parent.id) } label: {
+                    Label("\(parent.allSegments.count) 个片段", systemImage: "square.stack")
+                }.buttonStyle(.plain).font(.caption).foregroundStyle(.secondary).help("在网格中列出这条视频的全部片段")
+            }
+            Spacer()
+            if media.dirty, media.url != nil {
+                Menu {
+                    ForEach(ClipSaveMode.allCases, id: \.self) { item in
+                        Button { chooseMode(item) } label: {
+                            if item == mode { Label(item.menuTitle, systemImage: "checkmark") } else { Text(item.menuTitle) }
+                        }
+                    }
+                    Divider()
+                    Toggle("记住选择", isOn: Binding(get: { remember }, set: { value in
+                        if value { preferredMode = mode.rawValue }; remember = value
+                    }))
+                } label: { Text("方式") }.fixedSize()
+                Button(mode.rawValue) { save(asset) }.buttonStyle(.borderedProminent)
+                    .help(mode.help)
+            } else if media.url != nil {
+                Text("拖动两端把手选取一段").font(.caption).foregroundStyle(.tertiary)
+            }
+        }.frame(height: 30)
+    }
+
+    // Segment: rename, adjust range, get the 剪映 file, or delete.
+    @ViewBuilder private func segmentControls(_ segment: Segment) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button { model.openParent(of: segment.id) } label: { Label("整条视频", systemImage: "chevron.left") }
+                    .buttonStyle(.plain).foregroundStyle(VideotagPalette.accent).help("回到原视频")
+                Spacer()
+                Text("片段 · " + Segment.shortDuration(segment.duration)).font(.caption.weight(.medium))
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(VideotagPalette.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+            }
+            TextField("片段名称（可选，例如：拍嗝特写）", text: $labelDraft)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { model.renameSegment(segment.id, label: labelDraft) }
+                .onChange(of: segment.id) { _, _ in labelDraft = model.segment(segment.id)?.label ?? "" }
+            HStack(spacing: 8) {
+                if rangeChanged {
+                    Button("更新片段范围") { model.updateSegmentRange(segment.id, start: media.start, end: media.end) }.buttonStyle(.borderedProminent)
+                    Button("还原") { media.start = segment.start; media.end = segment.end; media.seek(segment.start) }
+                } else {
+                    segmentFileButton(segment)
+                }
+                Spacer()
+                Button(role: .destructive) { model.deleteSegments([segment.id]) } label: { Image(systemName: "trash") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help("删除片段（原视频和已生成的文件都保留）")
+            }.frame(height: 28)
+        }
+        .onDisappear { if labelDraft != (segment.label ?? "") { model.renameSegment(segment.id, label: labelDraft) } }
+    }
+    @ViewBuilder private func segmentFileButton(_ segment: Segment) -> some View {
+        if model.segmentPreparing.contains(segment.id) {
+            HStack(spacing: 6) { ProgressView().controlSize(.small); Text("正在准备剪映文件…").font(.caption).foregroundStyle(.secondary) }
+        } else if model.readySegmentFile(segment.id) != nil {
+            Button { model.revealSegmentFile(segment.id) } label: { Label("剪映文件已就绪", systemImage: "checkmark.circle") }
+                .buttonStyle(.plain).font(.caption).foregroundStyle(VideotagPalette.accent).help("可以直接从网格拖进剪映；点此在 Finder 中显示")
+        } else {
+            Button { model.revealSegmentFile(segment.id) } label: { Label("生成剪映文件", systemImage: "square.and.arrow.down") }
+                .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+    private func inheritedTags(_ segment: Segment, _ parent: MediaRecord) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("原视频标签（片段会一起被搜到）").font(.caption).foregroundStyle(.secondary)
+            if parent.tags.isEmpty { Text("原视频还没有标签").font(.caption).foregroundStyle(.tertiary) }
+            else {
+                FlowLayout(spacing: TagStyle.spacing) {
+                    ForEach(parent.tags, id: \.self) { tag in TagChip(text: tag) { model.showTag(tag) }.opacity(0.75) }
+                }
+            }
+        }
+    }
+    private func chooseMode(_ value: ClipSaveMode) {
         mode = value
-        if remember { preferredMode = value }
+        if remember { preferredMode = value.rawValue }
     }
     private func saveDraft() {
-        if let id = loadedID, media.url != nil {
+        if let id = loadedID, media.url != nil, model.segment(id) == nil {
             if media.dirty { model.clipDrafts[id] = ClipDraft(start: media.start, end: media.end) }
             else { model.clipDrafts.removeValue(forKey: id) }
         }
     }
     private func save(_ asset: LibraryAsset) {
         guard let record = model.record(asset.id) else { return }
-        if remember { preferredMode = mode }
+        if remember { preferredMode = mode.rawValue }
         media.player.pause()
         let start = media.start, end = media.end
-        saveDraft()
-        model.saveClip(record, start: start, end: end, replace: mode == "修改当前视频", started: { media.clear() })
+        switch mode {
+        case .segment:
+            model.markSegment(record, start: start, end: end)
+        case .newVideo, .replace:
+            if mode == .replace {
+                let impact = model.trimImpact(record, start: start, end: end)
+                if impact.shifted + impact.removed > 0 {
+                    let alert = NSAlert()
+                    alert.messageText = "这条视频有 \(impact.shifted + impact.removed) 个片段"
+                    alert.informativeText = (impact.shifted > 0 ? "\(impact.shifted) 个会跟着剪切移到新的时间位置（超出部分裁掉）。" : "")
+                        + (impact.removed > 0 ? "\(impact.removed) 个完全在保留范围之外，会被删除。" : "")
+                        + "已经生成给剪映的片段文件不受影响。"
+                    alert.addButton(withTitle: "继续修改"); alert.addButton(withTitle: "取消")
+                    guard alert.runModal() == .alertFirstButtonReturn else { return }
+                }
+            }
+            saveDraft()
+            model.saveClip(record, start: start, end: end, replace: mode == .replace, started: { media.clear() })
+        }
+    }
+}
+
+enum ClipSaveMode: String, CaseIterable {
+    case segment = "标记为片段", newVideo = "保存为新视频", replace = "修改当前视频"
+    var menuTitle: String { self == .segment ? "标记为片段（不生成文件）" : rawValue }
+    var help: String {
+        switch self {
+        case .segment: return "只记下这一段的起止，不生成文件；可以单独打标签、搜索，拖进剪映时自动生成片段文件"
+        case .newVideo: return "另存为一条新视频并收录，原视频不变"
+        case .replace: return "用选中的这段替换原视频文件"
+        }
+    }
+}
+
+/// Light blocks for a video's segments, aligned with RangeTrack's frame strip.
+struct SegmentStrip: View {
+    let segments: [Segment]
+    let duration: Double
+    let current: String?
+    let onSelect: (String) -> Void
+    @State private var hovered: String?
+    var body: some View {
+        GeometryReader { geometry in
+            let width = max(1, geometry.size.width - 24)
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.06)).frame(width: width, height: 4).offset(x: 12)
+                ForEach(segments) { segment in
+                    SegmentBlock(segment: segment, duration: duration, width: width, active: segment.id == current, hovered: $hovered, onSelect: onSelect)
+                }
+            }.frame(height: 14)
+        }.frame(height: 14).accessibilityLabel("这条视频的片段")
+    }
+}
+
+private struct SegmentBlock: View {
+    let segment: Segment
+    let duration: Double
+    let width: CGFloat
+    let active: Bool
+    @Binding var hovered: String?
+    let onSelect: (String) -> Void
+    private var isHovered: Bool { hovered == segment.id }
+    private var tip: String {
+        let tags = segment.tags.isEmpty ? "" : " · #" + segment.tags.joined(separator: " #")
+        return segment.title + " · " + segment.rangeText + tags
+    }
+    var body: some View {
+        let span = max(0.01, duration)
+        let x = CGFloat(segment.start / span) * width
+        let w = max(6, CGFloat(segment.duration / span) * width)
+        let fill: Color = active ? VideotagPalette.accent : VideotagPalette.accent.opacity(isHovered ? 0.6 : 0.32)
+        RoundedRectangle(cornerRadius: 3).fill(fill)
+            .frame(width: w, height: active || isHovered ? 12 : 9)
+            .offset(x: 12 + x)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside { hovered = segment.id } else if isHovered { hovered = nil }
+            }
+            .onTapGesture { if !active { onSelect(segment.id) } }
+            .help(tip)
+            .animation(TagStyle.reduceMotion ? nil : .easeOut(duration: TagStyle.hoverDuration), value: hovered)
+    }
+}
+
+/// Wrapping row layout for SwiftUI chips.
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 4
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 300
+        var x: CGFloat = 0, y: CGFloat = 0, line: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(ProposedViewSize(width: width, height: nil))
+            if x > 0, x + size.width > width { x = 0; y += line + spacing; line = 0 }
+            x += size.width + spacing; line = max(line, size.height)
+        }
+        return CGSize(width: width, height: y + line)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, line: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            if x > bounds.minX, x + size.width > bounds.maxX { x = bounds.minX; y += line + spacing; line = 0 }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(width: min(size.width, bounds.width), height: size.height))
+            x += size.width + spacing; line = max(line, size.height)
+        }
     }
 }
 
@@ -265,7 +451,7 @@ struct FilterPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack { Text("筛选").font(.headline); Spacer(); Button("清空") { let text = model.query.text; model.query = LibraryQuery(); model.query.text = text } }
-            options("类型", values: ["全部", "视频", "图片"], selected: model.query.kind) { kind in
+            options("类型", values: ["全部", "视频", "图片", "片段"], selected: model.query.kind) { kind in
                 model.query.kind = kind; if kind == "图片" { model.query.maximumDuration = nil }
             }
             VStack(alignment: .leading, spacing: 7) {
@@ -321,7 +507,7 @@ struct LibraryView: View {
                 HStack {
                     HStack(spacing: 7) {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("搜索文件名或标签", text: $model.query.text).textFieldStyle(.plain).focused($searchFocused)
+                        TextField("搜索文件名、标签或片段名", text: $model.query.text).textFieldStyle(.plain).focused($searchFocused)
                         Button { filterOpen.toggle() } label: {
                             Image(systemName: "line.3.horizontal.decrease").overlay(alignment: .topTrailing) {
                                 if model.query.isActive { Circle().fill(VideotagPalette.accent).frame(width: 5, height: 5).offset(x: 3, y: -3) }

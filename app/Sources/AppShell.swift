@@ -79,22 +79,41 @@ struct AboutView: View {
 
 struct AppSettingsView: View {
     @AppStorage("videotag.rememberSaveMode") private var remember = false
-    @AppStorage("videotag.saveMode") private var mode = "保存为新视频"
+    @AppStorage("videotag.saveMode") private var mode = ClipSaveMode.segment.rawValue
+    @AppStorage(LibraryModel.segmentDirectoryKey) private var segmentDirectory = ""
     private var defaultMode: Binding<String> {
         Binding(get: { remember ? mode : "每次选择" }, set: { value in
-            if value == "每次选择" { remember = false; mode = "保存为新视频" }
+            if value == "每次选择" { remember = false; mode = ClipSaveMode.segment.rawValue }
             else { mode = value; remember = true }
         })
     }
+    private var segmentFolder: URL { segmentDirectory.isEmpty ? LibraryModel.defaultSegmentRoot : URL(fileURLWithPath: segmentDirectory, isDirectory: true) }
     var body: some View {
         Form {
             Section("截取保存") {
                 Picker("默认保存方式", selection: defaultMode) {
                     Text("每次选择").tag("每次选择")
-                    Text("保存为新视频").tag("保存为新视频")
-                    Text("修改当前视频").tag("修改当前视频")
+                    ForEach(ClipSaveMode.allCases, id: \.self) { Text($0.rawValue).tag($0.rawValue) }
                 }
-                Text(remember ? (mode == "修改当前视频" ? "成功后替换原文件，不保留裁前副本。只有点击保存按钮才会执行。" : "生成新文件并收录，继承当前标签，保留原视频。") : "每次保存前选择方式；切换素材后恢复为「保存为新视频」。")
+                Text(remember ? (ClipSaveMode(rawValue: mode) ?? .segment).help : "默认「标记为片段」：只记下起止，不生成文件。也可在预览里改用另外两种方式。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("剪映片段文件") {
+                LabeledContent("片段目录") { Text(segmentFolder.path).lineLimit(1).truncationMode(.middle).textSelection(.enabled) }
+                HStack {
+                    Button("更改位置…") {
+                        let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
+                        panel.message = "选择片段文件的长期存放位置，例如外接硬盘。已生成的文件不会被移动。"
+                        if panel.runModal() == .OK, let url = panel.url { segmentDirectory = url.path }
+                    }
+                    if !segmentDirectory.isEmpty { Button("恢复默认") { segmentDirectory = "" } }
+                    Spacer()
+                    Button("在 Finder 中打开") {
+                        try? FileManager.default.createDirectory(at: segmentFolder, withIntermediateDirectories: true)
+                        NSWorkspace.shared.activateFileViewerSelecting([segmentFolder])
+                    }
+                }
+                Text("剪映按路径引用导入的文件，所以片段文件会一直保留，不会自动清理。确认剪映工程不再使用后，可以自己在 Finder 里删除。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("本地数据") {
@@ -104,7 +123,7 @@ struct AppSettingsView: View {
                 Text("通过「素材库」菜单备份或恢复标签和索引。备份包含缩略图与原路径，不包含原媒体。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-        }.formStyle(.grouped).padding(12).frame(width: 510, height: 350)
+        }.formStyle(.grouped).padding(12).frame(width: 540, height: 500)
             .tint(VideotagPalette.accent).preferredColorScheme(.light)
     }
 }
@@ -120,6 +139,8 @@ struct AppHelpView: View {
                 Text("先输入 # 选择或新建标签，多级路径如「#喂奶/冲奶」，父标签包含子标签。左侧三角只展开或收起，点击标签名称筛选素材；展开状态保存在本机。从素材标签跳转会自动展开祖先并定位，右侧只有叉号会移除关联。按 ⌘ 或 ⇧ 多选或从空白处框选，再批量编辑标签；拖动选中卡片可交付原文件。")
                 Text("左侧标签的「··· → 重命名或移动」修改整个标签及子层级，输入新的完整路径可移动位置；同名目标需要确认合并。右侧标签的「··· → 编辑所选素材的标签」只替换带有此标签的已选素材关联。选择候选只预览，点击保存才生效，取消不改数据。")
                 Text("视频悬停显示中央播放按钮，点击可在缩略图里播放；右侧预览也使用中央播放控制。同一时间只播放一条。")
+                Text("片段").font(.headline)
+                Text("拖动预览轨道两端选一段，点「标记为片段」：只记下起止，不生成文件。片段可以单独打标签、起名字；轨道下方的浅绿色块就是已有片段，点一下切换。搜索或点标签时，片段自己的标签命中才会单独出现；筛选「类型 → 片段」可列出全部片段。选中片段会在后台生成剪映可用的文件，之后直接拖进剪映即可。")
                 Text("视频截取").font(.headline)
                 Text("点击或拖动轨道中间查看对应时间的画面，不改变截取范围。拖动预览下方轨道的两端，再点击明确标注方式的保存按钮。另存生成新条目并继承标签；修改当前视频会在验证成功后替换原文件，不保留裁前副本。退出应用不保留未保存的截取范围。")
                 Text("移出与撤销").font(.headline)

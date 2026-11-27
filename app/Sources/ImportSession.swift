@@ -73,9 +73,13 @@ extension LibraryModel {
     }
     func removeSelectionFromLibrary() {
         guard !mediaBusy, let store, !selection.isEmpty else { return }
+        let segments = selection.filter { segment($0) != nil }
+        if !segments.isEmpty { deleteSegments(segments) }
+        let wholes = selection.subtracting(segments)
+        guard !wholes.isEmpty else { return }
         do {
-            let count = selection.count
-            _ = try store.removeFromLibrary(ids: selection)
+            let count = wholes.count
+            _ = try store.removeFromLibrary(ids: wholes)
             selection = []; previewID = nil
             try reloadRecords(); status = "已移出 \(count) 项，原文件保留；可撤销移出。"
         } catch { self.error = error.localizedDescription }

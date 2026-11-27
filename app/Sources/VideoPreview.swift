@@ -20,6 +20,8 @@ final class ClipModel: ObservableObject {
     @Published var timelineFrames: [NSImage] = []
     @Published var frameStatus = ""
     @Published var isPlaying = false
+    /// Segment previews loop inside their range instead of stopping at the end.
+    var loops = false
     private var observer: Any?
     private var frameTask: Task<Void, Never>?
     var dirty: Bool { start > 0.005 || end < duration - 0.005 }
@@ -28,12 +30,14 @@ final class ClipModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.position = time.seconds; self.isPlaying = self.player.rate > 0
-                if self.isPlaying, time.seconds >= self.end { self.player.pause(); self.seek(self.start) }
+                if self.isPlaying, time.seconds >= self.end {
+                    if self.loops { self.seek(self.start) } else { self.player.pause(); self.seek(self.start) }
+                }
             }
         }
     }
     deinit { if let observer { player.removeTimeObserver(observer) }; frameTask?.cancel() }
-    func clear() { PlaybackFocus.release(playbackID); isPlaying = false; player.pause(); player.replaceCurrentItem(with: nil); frameTask?.cancel(); url = nil; timelineFrames = [] }
+    func clear() { loops = false; PlaybackFocus.release(playbackID); isPlaying = false; player.pause(); player.replaceCurrentItem(with: nil); frameTask?.cancel(); url = nil; timelineFrames = [] }
     func load(_ file: URL) async throws {
         let info = try await MediaEngine.inspect(file)
         try Task.checkCancellation()

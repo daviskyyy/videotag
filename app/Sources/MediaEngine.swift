@@ -35,6 +35,15 @@ enum MediaEngine {
         return frames
     }
 
+    static func still(_ url: URL, at seconds: Double, maximumWidth: CGFloat = 480) async throws -> CGImage {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maximumWidth, height: maximumWidth)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.1, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.1, preferredTimescale: 600)
+        return try await generator.image(at: CMTime(seconds: max(0, seconds), preferredTimescale: 60000)).image
+    }
+
     static func inspect(_ url: URL) async throws -> MediaInfo {
         let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration).seconds

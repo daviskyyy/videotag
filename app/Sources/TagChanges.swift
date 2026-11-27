@@ -18,11 +18,13 @@ struct TagChangePlan: Equatable {
     let liveTags: [String: [String]]
     let removedTags: [String: [String]]
     let collisions: Set<String>
+    var liveSegmentTags: [String: [String]] = [:]
     var isNoOp: Bool { request.source == target }
     var isGlobal: Bool { request.scope == .library }
     var requiresMerge: Bool { isGlobal && !collisions.isEmpty }
-    var affectedCount: Int { liveTags.count }
-    var duplicateCount: Int { liveTags.values.filter { $0.contains(target) }.count }
+    var affectedCount: Int { liveTags.count + liveSegmentTags.count }
+    var affectedSegmentCount: Int { liveSegmentTags.count }
+    var duplicateCount: Int { (Array(liveTags.values) + Array(liveSegmentTags.values)).filter { $0.contains(target) }.count }
 
     func remap(_ path: String) -> String {
         guard TagPath.includes(request.source, path) else { return path }

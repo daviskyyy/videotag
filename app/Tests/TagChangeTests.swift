@@ -117,8 +117,8 @@ struct TagChangeTests {
         try check(try Data(contentsOf: originalA.asset.url) == Data("owned fixture a".utf8), "改名不修改或移动原媒体")
         let archive = try global.archiveData(), restored = try LibraryStore(directory: root.appendingPathComponent("Restore"))
         try restored.restore(archive)
-        try check(try LibraryStore.readArchive(archive).version == 2 && Set(asset(restored, "a").tags) == Set(asset(global, "a").tags),
-                  "重命名后备份恢复沿用 v2 并保留结果")
+        try check(try LibraryStore.readArchive(archive).version == 3 && Set(asset(restored, "a").tags) == Set(asset(global, "a").tags),
+                  "重命名后备份（v3）恢复保留结果")
         let reopened = try LibraryStore(directory: global.directory)
         try check(try reopened.tags() == global.tags(), "新连接读回完整新路径")
 

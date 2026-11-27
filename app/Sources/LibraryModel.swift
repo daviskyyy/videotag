@@ -13,8 +13,18 @@ struct ClipDraft { var start: Double; var end: Double }
 final class LibraryModel: ObservableObject {
     private static let openModels = NSHashTable<LibraryModel>.weakObjects()
     @Published var assets: [LibraryAsset] = []
-    @Published var records: [MediaRecord] = [] { didSet { recordIndex = Dictionary(records.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first }) } }
+    @Published var records: [MediaRecord] = [] {
+        didSet {
+            recordIndex = Dictionary(records.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+            segmentIndex = Dictionary(records.flatMap(\.allSegments).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+    }
     private var recordIndex: [String: Int] = [:]
+    private(set) var segmentIndex: [String: Segment] = [:]
+    /// Segment files being generated for 剪映, keyed by segment id.
+    @Published var segmentPreparing: Set<String> = []
+    var segmentFileTasks: [String: Task<URL, Error>] = [:]
+    var segmentRootOverride: URL?
     @Published var tagPaths: [String] = []
     @Published private(set) var recentTagPaths: [String] = []
     @Published private(set) var tagTree = TagTree()
@@ -100,7 +110,9 @@ final class LibraryModel: ObservableObject {
         for work in discoveryPreviews.values { work.cancel() }
         discoveryPreviews.removeAll()
     }
-    var preview: LibraryAsset? { assets.first { $0.id == previewID } }
+    // A freshly marked or strip-selected segment can be previewed even while the
+    // grid hides segments (全部素材 shows whole assets only).
+    var preview: LibraryAsset? { assets.first { $0.id == previewID } ?? previewID.flatMap(segmentAsset) }
     var selectAllState: NSControl.StateValue {
         let visible = Set(assets.map(\.id))
         let count = selection.intersection(visible).count
@@ -136,17 +148,39 @@ final class LibraryModel: ObservableObject {
         guard !isDiscovery, !suppressTagFilters else { return }
         let batchIDs: Set<String>
         if case .batch(let id) = section { batchIDs = (try? store?.importBatchIDs(id)) ?? [] } else { batchIDs = [] }
-        assets = sort.sorted(records.filter { record in
+        var sectionTag: String?
+        if case .tag(let path) = section { sectionTag = path }
+        // Filter first, then sort; segment cards follow their parent's position.
+        var result: [LibraryAsset] = []
+        for record in sort.sorted(records) {
             switch section {
-            case .untagged: if !record.tags.isEmpty { return false }
-            case .tag(let path): if !record.tags.contains(where: { TagPath.includes(path, $0) }) { return false }
-            case .batch: if !batchIDs.contains(record.id) { return false }
-            case .all: break
+            case .untagged: if !record.tags.isEmpty || !record.allSegments.isEmpty { continue }
+            case .batch: if !batchIDs.contains(record.id) { continue }
+            case .all, .tag: break
             }
-            return query.matches(record, availability: availability[record.id] ?? .missing)
-        }).map(\.asset)
-        selection.formIntersection(Set(assets.map(\.id)))
-        if let id = previewID, !assets.contains(where: { $0.id == id }) { previewID = nil }
+            let state = availability[record.id] ?? .missing
+            var whole = query.matches(record, availability: state)
+            if let sectionTag, !record.tags.contains(where: { TagPath.includes(sectionTag, $0) }) { whole = false }
+            if whole { result.append(record.asset) }
+            for segment in record.allSegments where query.matchesSegment(segment, parent: record, availability: state, sectionTag: sectionTag) {
+                result.append(segmentAsset(segment, parent: record))
+            }
+        }
+        assets = result
+        var keep = Set(result.map(\.id))
+        if let id = previewID, segmentIndex[id] != nil { keep.insert(id) }
+        selection.formIntersection(keep)
+        if let id = previewID, !keep.contains(id) { previewID = nil }
+    }
+    func segment(_ id: String) -> Segment? { segmentIndex[id] }
+    /// The record itself, or the parent video of a segment id.
+    func parentRecord(_ id: String) -> MediaRecord? { record(id) ?? segmentIndex[id].flatMap { record($0.assetID) } }
+    func segmentAsset(_ segment: Segment, parent: MediaRecord) -> LibraryAsset {
+        LibraryAsset(url: URL(fileURLWithPath: parent.path), isVideo: true, recordID: parent.id, segment: segment.ref)
+    }
+    func segmentAsset(_ id: String) -> LibraryAsset? {
+        guard let segment = segmentIndex[id], let parent = record(segment.assetID) else { return nil }
+        return segmentAsset(segment, parent: parent)
     }
     func record(_ id: String) -> MediaRecord? {
         guard let index = recordIndex[id], records.indices.contains(index), records[index].id == id else { return nil }
@@ -162,7 +196,7 @@ final class LibraryModel: ObservableObject {
         query = LibraryQuery()
         sidebarReveal = revealInSidebar ? TagRevealRequest(path: tag) : nil
     }
-    func tags(for id: String) -> [String] { record(id)?.tags ?? [] }
+    func tags(for id: String) -> [String] { record(id)?.tags ?? segmentIndex[id]?.tags ?? [] }
     func count(tag: String) -> Int { tagTree.nodes[tag]?.count ?? 0 }
     func toggleTagExpansion(_ tag: String) {
         guard !mediaBusy, tagTree.nodes[tag]?.hasChildren == true else { return }
@@ -182,7 +216,7 @@ final class LibraryModel: ObservableObject {
         tagTree = TagTree(paths: tagPaths, records: records)
         tagExpansion.reconcile(tagTree)
         refreshVisibleTags()
-        untaggedCount = records.filter { $0.tags.isEmpty }.count
+        untaggedCount = records.filter { $0.tags.isEmpty && $0.allSegments.isEmpty }.count
         if let sidebarReveal, tagTree.nodes[sidebarReveal.path] == nil { self.sidebarReveal = nil }
         if refreshAvailability {
             availability = Dictionary(uniqueKeysWithValues: records.map { ($0.id, FileAvailability.of($0)) })
@@ -194,6 +228,13 @@ final class LibraryModel: ObservableObject {
             for record in records where availability[record.id] == nil { availability[record.id] = FileAvailability.of(record) }
         }
         durations = Dictionary(uniqueKeysWithValues: records.compactMap { r in r.duration.map { (r.id, $0) } })
+        // Segment cards share their parent's file state; their duration is the range.
+        for record in records {
+            for segment in record.allSegments {
+                availability[segment.id] = availability[record.id] ?? .missing
+                durations[segment.id] = segment.duration
+            }
+        }
         applyFilters()
     }
 
@@ -239,6 +280,7 @@ final class LibraryModel: ObservableObject {
                             failures.remove(record.id)
                         } catch { guard !Task.isCancelled else { return }; failures.insert(record.id) }
                     }
+                    try await refreshSegmentThumbnails()
                     try reloadRecords()
                     status = "\(records.count) 项已收录 · 原文件保持原名原位"
                 }
@@ -416,6 +458,13 @@ final class LibraryModel: ObservableObject {
             let info: MediaInfo
             if replace { info = try await MediaEngine.replaceCurrentFile(record.asset.url, start: start, end: end) }
             else { info = try await MediaEngine.export(record.asset.url, start: start, end: end, to: destination) }
+            if replace {
+                // The parent timeline changed: move segments onto it before anything reloads.
+                for segment in record.allSegments { thumbnails.removeValue(forKey: segment.id) }
+                if let trimmed = try? store?.applyTrim(assetID: record.id, start: start, end: end), trimmed.removed > 0 {
+                    status = "已删除 \(trimmed.removed) 个落在保留范围之外的片段"
+                }
+            }
             let result = ClipSaveResult(url: replace ? record.asset.url : destination.standardizedFileURL,
                                         sourceID: record.id, tags: tags, replacing: replace, info: info)
             clipSaveResult = result
@@ -495,6 +544,7 @@ final class LibraryModel: ObservableObject {
 
     func didSelect(_ indices: Set<IndexPath>, preview index: Int? = nil, showPreview: Bool = true) {
         selection = Set(indices.compactMap { assets.indices.contains($0.item) ? assets[$0.item].id : nil })
+        prepareSegmentFiles(selection)
         if !showPreview {
             if !selection.contains(previewID ?? "") { previewID = nil }
             return

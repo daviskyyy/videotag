@@ -21,6 +21,7 @@ final class MarqueeCollectionView: NSCollectionView {
     var interactionEnabled = true
     var onSelection: ((Set<IndexPath>, Int?) -> Void)?
     var onRemove: (() -> Void)?
+    var menuProvider: (() -> NSMenu?)?
     let marquee = SelectionOverlay()
     override func menu(for event: NSEvent) -> NSMenu? {
         guard interactionEnabled, onRemove != nil else { return nil }
@@ -28,11 +29,8 @@ final class MarqueeCollectionView: NSCollectionView {
             selectionIndexPaths = [path]; onSelection?([path], nil)
         }
         guard !selectionIndexPaths.isEmpty else { return nil }
-        let menu = NSMenu()
-        let item = NSMenuItem(title: "移出素材库（保留原文件）", action: #selector(removeSelection), keyEquivalent: "")
-        item.target = self; menu.addItem(item); return menu
+        return menuProvider?()
     }
-    @objc private func removeSelection() { onRemove?() }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 51, event.modifierFlags.contains(.command), onRemove != nil { onRemove?(); return }
         super.keyDown(with: event)
@@ -142,6 +140,10 @@ struct NativeAssetGrid: NSViewRepresentable {
         guard let collection = coordinator.collection else { return }
         collection.interactionEnabled = !model.mediaBusy
         collection.onRemove = model.isDiscovery ? nil : { [weak model] in model?.removeSelectionFromLibrary() }
+        collection.menuProvider = { [weak model] in
+            guard let model else { return nil }
+            return GridMenu.make(model)
+        }
         coordinator.syncing = true
         defer { coordinator.syncing = false }
         let ids = model.assets.map(\.id)
@@ -208,14 +210,26 @@ struct NativeAssetGrid: NSViewRepresentable {
             guard !model.mediaBusy else { return false }
             do {
                 let assets = indexPaths.sorted().compactMap { model.assets.indices.contains($0.item) ? model.assets[$0.item] : nil }
-                delivery = try FileDelivery.prepare(assets)
-                model.status = "已准备 \(assets.count) 个原位文件，可拖入剪映的媒体区"
+                // Whole assets travel as their original file; segments as their
+                // long-lived exported file. Any item not ready rejects the whole batch.
+                let pending = assets.filter { $0.isSegment && model.readySegmentFile($0.id) == nil }
+                if !pending.isEmpty {
+                    model.prepareSegmentFiles(Set(pending.map(\.id)))
+                    delivery = nil; model.status = "片段准备中…（\(pending.count) 个），稍候再拖"
+                    return false
+                }
+                delivery = try FileDelivery.prepare(assets.map { asset in
+                    asset.isSegment ? LibraryAsset(url: model.readySegmentFile(asset.id)!, isVideo: true) : asset
+                })
+                let segments = assets.filter(\.isSegment).count
+                model.status = segments > 0 ? "已准备 \(assets.count) 个文件（含 \(segments) 个片段文件），可拖入剪映的媒体区" : "已准备 \(assets.count) 个原位文件，可拖入剪映的媒体区"
                 return true
             } catch { delivery = nil; model.status = error.localizedDescription; return false }
         }
         func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> NSPasteboardWriting? {
             guard model.assets.indices.contains(indexPath.item) else { return nil }
-            let url = model.assets[indexPath.item].url
+            let asset = model.assets[indexPath.item]
+            guard let url = asset.isSegment ? model.readySegmentFile(asset.id) : asset.url else { return nil }
             guard delivery?.fileURLs.contains(url) == true else { return nil }
             return url as NSURL
         }
@@ -230,3 +244,46 @@ struct NativeAssetGrid: NSViewRepresentable {
     }
 }
 
+
+/// NSMenuItem that runs a closure, so grid menus stay declarative.
+final class ActionMenuItem: NSMenuItem {
+    private let handler: () -> Void
+    init(_ title: String, enabled: Bool = true, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(run), keyEquivalent: "")
+        target = self; isEnabled = enabled
+    }
+    required init(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    @objc private func run() { handler() }
+}
+
+@MainActor
+enum GridMenu {
+    static func make(_ model: LibraryModel) -> NSMenu? {
+        let ids = model.selection
+        guard !ids.isEmpty else { return nil }
+        let menu = NSMenu(); menu.autoenablesItems = false
+        let segments = ids.filter { model.segment($0) != nil }
+        let wholes = ids.subtracting(segments)
+        if segments.count == 1, let id = segments.first, wholes.isEmpty {
+            let available = model.availability[id] == .available
+            menu.addItem(ActionMenuItem("生成剪映可用文件并在 Finder 中显示", enabled: available) { model.revealSegmentFile(id) })
+            menu.addItem(ActionMenuItem("在 Finder 中显示原片", enabled: available) {
+                if let parent = model.parentRecord(id) { NSWorkspace.shared.activateFileViewerSelecting([parent.asset.url]) }
+            })
+            menu.addItem(ActionMenuItem("查看整条视频") { model.openParent(of: id) })
+            menu.addItem(.separator())
+        }
+        if wholes.count == 1, let id = wholes.first, let record = model.record(id), record.isVideo, !record.allSegments.isEmpty {
+            menu.addItem(ActionMenuItem("显示这条视频的 \(record.allSegments.count) 个片段") { model.showSegments(of: id) })
+            menu.addItem(.separator())
+        }
+        if !segments.isEmpty {
+            menu.addItem(ActionMenuItem(segments.count == 1 ? "删除片段（不影响原片）" : "删除 \(segments.count) 个片段（不影响原片）") { model.deleteSegments(segments) })
+        }
+        if !wholes.isEmpty {
+            menu.addItem(ActionMenuItem("移出素材库（保留原文件）") { model.removeSelectionFromLibrary() })
+        }
+        return menu
+    }
+}

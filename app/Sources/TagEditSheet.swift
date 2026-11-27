@@ -35,7 +35,7 @@ struct TagEditSheet: View {
                 if plan.isNoOp {
                     Text("新旧路径相同，无需保存。").font(.callout).foregroundStyle(.secondary)
                 } else if isGlobal {
-                    Text("将更新 \(plan.catalogMapping.count) 个标签路径、\(plan.affectedCount) 项素材及 \(plan.removedTags.count) 项移出恢复记录。").font(.callout)
+                    Text("将更新 \(plan.catalogMapping.count) 个标签路径、\(plan.affectedCount - plan.affectedSegmentCount) 项素材" + (plan.affectedSegmentCount > 0 ? "、\(plan.affectedSegmentCount) 个片段" : "") + "及 \(plan.removedTags.count) 项移出恢复记录。").font(.callout)
                     if plan.requiresMerge {
                         Text("目标中已有 \(plan.collisions.count) 个同名标签路径；保存后会合并关联并去重。").font(.callout).foregroundStyle(.orange)
                         Toggle("确认合并同名标签", isOn: $mergeConfirmed).toggleStyle(.checkbox)

@@ -18,14 +18,18 @@ struct TagTree {
     init(paths: [String] = [], records: [MediaRecord] = []) {
         var allPaths = Set<String>()
         var ancestors: [String: [String]] = [:]
-        for path in Set(paths + records.flatMap(\.tags)) {
+        for path in Set(paths + records.flatMap(\.tags) + records.flatMap { $0.allSegments.flatMap(\.tags) }) {
             guard (try? TagPath.normalize(path)) == path else { continue }
             let chain = TagPath.ancestors(path)
             ancestors[path] = chain; allPaths.formUnion(chain)
         }
         var counts: [String: Int] = [:]
         var assignments: [String: Set<String>] = [:]
-        for record in records { assignments[record.id, default: []].formUnion(record.tags) }
+        // count = assets + segments that carry the tag themselves (same as the agent).
+        for record in records {
+            assignments[record.id, default: []].formUnion(record.tags)
+            for segment in record.allSegments { assignments[segment.id, default: []].formUnion(segment.tags) }
+        }
         for tags in assignments.values {
             // One asset can match several children and the parent directly.
             // Count its UUID once at every included level.
