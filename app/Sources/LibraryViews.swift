@@ -302,7 +302,7 @@ struct LibraryPreview: View {
             if parent.tags.isEmpty { Text("原视频还没有标签").font(.caption).foregroundStyle(.tertiary) }
             else {
                 FlowLayout(spacing: TagStyle.spacing) {
-                    ForEach(parent.tags, id: \.self) { tag in TagChip(text: tag) { model.showTag(tag) }.opacity(0.75) }
+                    ForEach(parent.tags, id: \.self) { tag in TagChip(text: tag) { model.filterByTag(tag) }.opacity(0.75) }
                 }
             }
         }
@@ -436,56 +436,41 @@ struct FlowLayout: Layout {
 
 struct SortMenu: View {
     @ObservedObject var model: LibraryModel
+    private var availableKeys: [SortKey] {
+        model.hasActiveSearch ? SortKey.allCases : SortKey.allCases.filter { $0 != .relevance }
+    }
+    private var active: LibrarySort { model.effectiveSort }
     var body: some View {
         Menu {
-            Picker("排序方式", selection: $model.sort.key) { ForEach(SortKey.allCases, id: \.self) { Text($0.rawValue).tag($0) } }.pickerStyle(.inline)
-            Picker("方向", selection: $model.sort.ascending) {
-                Text(model.sort.key.ascendingLabel).tag(true)
-                Text(model.sort.key.descendingLabel).tag(false)
+            Picker("排序方式", selection: Binding(
+                get: { active.key },
+                set: { key in
+                    var next = model.sort
+                    next.key = key
+                    model.sort = next
+                }
+            )) {
+                ForEach(availableKeys, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.inline)
-            if model.sort.key == .duration { Text("图片和未知时长排在最后").font(.caption) }
+            if active.key.showsDirection {
+                Picker("方向", selection: Binding(
+                    get: { active.ascending },
+                    set: { asc in
+                        var next = active
+                        next.ascending = asc
+                        model.sort = next
+                    }
+                )) {
+                    Text(active.key.ascendingLabel).tag(true)
+                    Text(active.key.descendingLabel).tag(false)
+                }.pickerStyle(.inline)
+            }
+            if active.key == .duration { Text("图片和未知时长排在最后").font(.caption) }
         } label: {
-            Label(model.sort.key.rawValue, systemImage: model.sort.ascending ? "arrow.up" : "arrow.down").labelStyle(.titleAndIcon)
-        }.menuStyle(.borderlessButton).fixedSize().help("排序：\(model.sort.key.rawValue) · \(model.sort.ascending ? model.sort.key.ascendingLabel : model.sort.key.descendingLabel)")
-    }
-}
-
-struct FilterPanel: View {
-    @ObservedObject var model: LibraryModel
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack { Text("筛选").font(.headline); Spacer(); Button("清空") { let text = model.query.text; model.query = LibraryQuery(); model.query.text = text } }
-            options("类型", values: ["全部", "视频", "图片", "片段"], selected: model.query.kind) { kind in
-                model.query.kind = kind; if kind == "图片" { model.query.maximumDuration = nil }
-            }
-            VStack(alignment: .leading, spacing: 7) {
-                Text("时长上限").font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    ForEach(["不限", "30秒", "1分"], id: \.self) { label in
-                        let value: Double? = label == "不限" ? nil : label == "30秒" ? 30 : 60
-                        Button(label) { model.query.maximumDuration = value }.buttonStyle(.bordered).tint(model.query.maximumDuration == value ? VideotagPalette.accent : .gray)
-                    }
-                }.disabled(model.query.kind == "图片")
-            }
-            options("状态", values: ["全部", "可用", "离线", "失联"], selected: model.query.availability) { model.query.availability = $0 }
-            Divider()
-            Picker("标签条件", selection: $model.query.combination) { ForEach(TagCombination.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(model.tagPaths, id: \.self) { tag in
-                        TagChip(text: tag, selected: model.query.tags.contains(tag)) {
-                            if model.query.tags.contains(tag) { model.query.tags.removeAll { $0 == tag } } else { model.query.tags.append(tag) }
-                        }
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }.frame(maxHeight: 190)
-        }.padding(18).frame(width: 300)
-    }
-    private func options(_ title: String, values: [String], selected: String, action: @escaping (String) -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            HStack { ForEach(values, id: \.self) { value in Button(value) { action(value) }.buttonStyle(.bordered).tint(value == selected ? VideotagPalette.accent : .gray) } }
-        }
+            Label(active.key.rawValue, systemImage: active.key == .relevance ? "arrow.up.arrow.down" : (active.ascending ? "arrow.up" : "arrow.down"))
+                .labelStyle(.titleAndIcon)
+        }.menuStyle(.borderlessButton).fixedSize()
+            .help(active.key == .relevance ? "排序：相关度（匹配最准确的在前）" : "排序：\(active.key.rawValue) · \(active.ascending ? active.key.ascendingLabel : active.key.descendingLabel)")
     }
 }
 
@@ -493,7 +478,6 @@ struct LibraryView: View {
     @StateObject private var model = LibraryModel()
     @State private var navOpen = true
     @State private var collectOpen = false
-    @State private var filterOpen = false
     @State private var createTagOpen = false
     @State private var newTag = ""
     @FocusState private var searchFocused: Bool
@@ -507,22 +491,12 @@ struct LibraryView: View {
                     Text("\(model.assets.count)").foregroundStyle(.secondary)
                     Button { collectOpen = true } label: { Label("收录素材", systemImage: "plus") }.buttonStyle(.borderedProminent).disabled(model.store == nil || model.importRunning)
                     Spacer(minLength: 8)
-                }.padding(18)
-                HStack {
-                    HStack(spacing: 7) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("搜索文件名、标签或片段名", text: $model.query.text).textFieldStyle(.plain).focused($searchFocused)
-                        Button { filterOpen.toggle() } label: {
-                            Image(systemName: "line.3.horizontal.decrease").overlay(alignment: .topTrailing) {
-                                if model.query.isActive { Circle().fill(VideotagPalette.accent).frame(width: 5, height: 5).offset(x: 3, y: -3) }
-                            }
-                        }.buttonStyle(.plain).help("筛选").popover(isPresented: $filterOpen) { FilterPanel(model: model) }
-                    }.padding(10).frame(maxWidth: 350).background(Color.gray.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
-                    Spacer(minLength: 8)
                     SortMenu(model: model)
                     Slider(value: $model.cellWidth, in: 140...230).frame(width: 90).help("缩略图大小")
                     Button { model.reload() } label: { Image(systemName: "arrow.clockwise") }.disabled(model.loading).help("刷新")
-                }.padding(.horizontal, 18).padding(.bottom, 10)
+                }.padding(.horizontal, 18).padding(.top, 16).padding(.bottom, 10)
+                QueryBarView(model: model, searchFocused: $searchFocused)
+                    .padding(.horizontal, 18).padding(.bottom, 10)
                 HStack {
                     SelectAllCheckbox(state: model.selectAllState, enabled: !model.assets.isEmpty) { model.setAllSelected($0) }.frame(width: 58, height: 20)
                     Text("\(model.assets.count) 项").font(.caption).foregroundStyle(.secondary)
@@ -582,12 +556,25 @@ struct LibraryView: View {
             .alert("未能完成操作", isPresented: Binding(get: { model.error != nil && !collectOpen && model.tagEditRequest == nil }, set: { if !$0 { model.error = nil } })) { Button("好") { model.error = nil } } message: { Text(model.error ?? "") }
     }
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            navRow("全部素材", count: model.records.count, section: .all)
-            navRow("待打标签", count: model.untaggedCount, section: .untagged)
-            RecentImportsSection(model: model).padding(.top, 10)
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                sidebarButton("全部素材", count: model.records.count, selected: model.section == .all && model.query.kind != "片段") {
+                    model.section = .all
+                    if model.query.kind == "片段" { model.query.kind = "全部" }
+                }
+                sidebarButton("片段", count: model.totalSegmentCount, selected: model.section == .all && model.query.kind == "片段") {
+                    model.section = .all
+                    model.query.kind = "片段"
+                }
+                sidebarButton("待打标签", count: model.untaggedCount, selected: model.section == .untagged) {
+                    model.section = .untagged
+                    if model.query.kind == "片段" { model.query.kind = "全部" }
+                }
+            }
+            RecentImportsSection(model: model).padding(.top, 8)
+            SavedSearchesSection(model: model).padding(.top, 8)
             HStack { Text("标签").font(.caption).foregroundStyle(.secondary); Spacer(); Button { createTagOpen = true } label: { Image(systemName: "plus") }.buttonStyle(.plain) }
-                .padding(.top, 18)
+                .padding(.top, 14)
                 .popover(isPresented: $createTagOpen) {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("新标签").font(.headline)
@@ -601,10 +588,10 @@ struct LibraryView: View {
             SidebarTagTree(model: model)
         }.padding(16).frame(width: 205).background(Color.gray.opacity(0.045))
     }
-    private func navRow(_ name: String, count: Int, section: LibrarySection) -> some View {
-        Button { model.section = section } label: {
+    private func sidebarButton(_ name: String, count: Int, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             HStack { Text(name); Spacer(); Text("\(count)").font(.caption).foregroundStyle(.secondary) }
-                .padding(9).frame(maxWidth: .infinity).background(model.section == section ? VideotagPalette.soft : .clear, in: RoundedRectangle(cornerRadius: 7)).contentShape(Rectangle())
+                .padding(9).frame(maxWidth: .infinity).background(selected ? VideotagPalette.soft : .clear, in: RoundedRectangle(cornerRadius: 7)).contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
 }

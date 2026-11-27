@@ -204,7 +204,7 @@ struct SegmentTests {
         model.availability = [a: .available, b: .available, "33333333-3333-3333-3333-333333333333": .available]
         func ids() -> [String] { model.assets.map { $0.isSegment ? "片段" : ($0.id == a ? "整条" : "其他") } }
         model.applyFilters()
-        try check(ids() == ["整条", "其他"], "全部素材默认只显示整条素材")
+        try check(ids() == ["其他", "整条"], "全部素材默认只显示整条素材（最新收录在前）")
         model.section = .tag("场景/卧室")
         try check(ids() == ["整条"], "点「卧室」只出整条视频（片段只继承到卧室）")
         model.section = .tag("动作/拍嗝")
@@ -219,7 +219,7 @@ struct SegmentTests {
         query = LibraryQuery(); query.kind = "片段"; model.query = query
         try check(ids() == ["片段"], "类型「片段」列出所有片段")
         query = LibraryQuery(); query.tags = ["动作/拍嗝"]; query.combination = .exclude; model.query = query
-        try check(ids() == ["整条", "其他"], "排除条件不会把片段单独列出")
+        try check(ids() == ["其他", "整条"], "排除条件不会把片段单独列出")
         query = LibraryQuery(); query.tags = ["动作/拍嗝"]; query.maximumDuration = 2; model.query = query
         try check(ids().isEmpty, "时长上限按片段自身长度判断")
         model.query = LibraryQuery(); model.section = .untagged

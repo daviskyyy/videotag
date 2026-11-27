@@ -227,7 +227,7 @@ final class MediaCardView: NSView {
         let top = bounds.width + CardLayout.tagTopOffset
         let frames = CardLayout.tagFrames(displayedTags, width: bounds.width).frames
         for (tag, frame) in zip(displayedTags, frames) {
-            let button = HoverTagButton(CardLayout.label(tag)) { [weak self] in self?.model?.showTag(tag) }
+            let button = HoverTagButton(CardLayout.label(tag)) { [weak self] in self?.model?.filterByTag(tag) }
             button.toolTip = tag; button.frame = frame.offsetBy(dx: 0, dy: top)
             addSubview(button); tagButtons.append(button)
         }

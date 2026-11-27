@@ -14,8 +14,8 @@ struct SidebarTagTree: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(model.visibleTagRows) { node in
-                        SidebarTagRow(node: node, expanded: model.expandedTagPaths.contains(node.path), selected: model.section == .tag(node.path),
-                                      select: { model.showTag(node.path, revealInSidebar: false) }, toggle: { model.toggleTagExpansion(node.path) }, remove: { model.deleteTag(node.path) }, edit: { model.beginTagEdit(node.path, scope: .library) }, canEdit: model.canEditTags)
+                        SidebarTagRow(node: node, expanded: model.expandedTagPaths.contains(node.path), selected: model.query.tags.contains(node.path) || model.section == .tag(node.path),
+                                      select: { model.toggleQueryTag(node.path) }, toggle: { model.toggleTagExpansion(node.path) }, remove: { model.deleteTag(node.path) }, edit: { model.beginTagEdit(node.path, scope: .library) }, canEdit: model.canEditTags)
                             .id(node.path)
                             .transition(.opacity)
                     }

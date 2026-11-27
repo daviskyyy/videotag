@@ -1,13 +1,24 @@
 import Foundation
 
 enum SortKey: String, CaseIterable {
-    case collected = "收录时间", name = "文件名", modified = "修改时间", duration = "视频时长"
+    case relevance = "相关度", collected = "收录时间", name = "文件名", modified = "修改时间", duration = "视频时长"
     var ascendingLabel: String {
-        switch self { case .collected, .modified: return "最早的在前"; case .name: return "A → Z，1 → 10"; case .duration: return "短的在前" }
+        switch self {
+        case .relevance: return "最不相关在前"
+        case .collected, .modified: return "最早的在前"
+        case .name: return "A → Z，1 → 10"
+        case .duration: return "短的在前"
+        }
     }
     var descendingLabel: String {
-        switch self { case .collected, .modified: return "最新的在前"; case .name: return "Z → A，10 → 1"; case .duration: return "长的在前" }
+        switch self {
+        case .relevance: return "最相关的在前"
+        case .collected, .modified: return "最新的在前"
+        case .name: return "Z → A，10 → 1"
+        case .duration: return "长的在前"
+        }
     }
+    var showsDirection: Bool { self != .relevance }
 }
 
 /// Sorting always runs after filtering. Unknown values (and images, for duration)
@@ -15,15 +26,25 @@ enum SortKey: String, CaseIterable {
 /// time, then UUID, so equal values never shuffle between refreshes.
 struct LibrarySort: Equatable {
     var key: SortKey = .collected
-    var ascending = true
+    var ascending = false
     private static let keyName = "videotag.sortKey"
     private static let directionName = "videotag.sortAscending"
 
     static func load(_ defaults: UserDefaults?) -> LibrarySort {
+        loadWithOrigin(defaults).sort
+    }
+    static func loadWithOrigin(_ defaults: UserDefaults?) -> (sort: LibrarySort, explicit: Bool) {
         var sort = LibrarySort()
-        if let raw = defaults?.string(forKey: keyName), let key = SortKey(rawValue: raw) { sort.key = key }
-        if defaults?.object(forKey: directionName) != nil { sort.ascending = defaults!.bool(forKey: directionName) }
-        return sort
+        var explicit = false
+        if let raw = defaults?.string(forKey: keyName), let key = SortKey(rawValue: raw) {
+            sort.key = key
+            explicit = key != .relevance
+        }
+        if defaults?.object(forKey: directionName) != nil {
+            sort.ascending = defaults!.bool(forKey: directionName)
+            explicit = explicit || sort.key != .relevance
+        }
+        return (sort, explicit)
     }
     func save(_ defaults: UserDefaults?) {
         defaults?.set(key.rawValue, forKey: Self.keyName); defaults?.set(ascending, forKey: Self.directionName)
@@ -31,7 +52,7 @@ struct LibrarySort: Equatable {
 
     func value(_ record: MediaRecord) -> Double? {
         switch key {
-        case .collected: return record.collectedAt
+        case .relevance, .collected: return record.collectedAt
         case .modified: return record.sourceModifiedAt
         case .duration: return record.isVideo ? record.duration : nil
         case .name: return nil

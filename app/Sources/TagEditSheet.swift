@@ -67,7 +67,7 @@ struct EditableAssetTagRow: View {
     let tag: String
     var body: some View {
         HStack {
-            TagChip(text: tag, onRemove: { model.changeTags(ids: ids, remove: [tag]) }) { model.showTag(tag) }
+            TagChip(text: tag, onRemove: { model.changeTags(ids: ids, remove: [tag]) }) { model.filterByTag(tag) }
             Spacer(minLength: 4)
             Menu {
                 Button("编辑所选素材的标签…") { model.beginTagEdit(tag, scope: .assets(ids)) }

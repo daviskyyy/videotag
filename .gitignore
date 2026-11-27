@@ -77,3 +77,4 @@
 !/app/Tools/test-grid-sort.sh
 !/app/Tools/test-passthrough.sh
 !/app/Tools/test-feedback.sh
+!/app/Tools/test-query-bar.sh

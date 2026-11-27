@@ -21,6 +21,7 @@ struct MediaRecord: Codable, Identifiable {
     var suggestions: [StoredSuggestion]? = nil
     var asset: LibraryAsset { LibraryAsset(url: URL(fileURLWithPath: path), isVideo: isVideo, recordID: id) }
     var allSegments: [Segment] { segments ?? [] }
+    var orientation: MediaOrientation? { MediaOrientation.of(width: width, height: height) }
 }
 
 struct IndexArchive: Codable {
@@ -58,27 +59,82 @@ enum FileAvailability: String, CaseIterable {
     }
 }
 
-enum TagCombination: String, CaseIterable { case all = "包含全部", any = "包含任意", exclude = "排除" }
-struct LibraryQuery: Equatable {
+enum MediaOrientation: String, CaseIterable, Codable {
+    case vertical = "竖屏", horizontal = "横屏", square = "方形"
+    var symbol: String {
+        switch self { case .vertical: return "rectangle.portrait"; case .horizontal: return "rectangle"; case .square: return "square" }
+    }
+    static func of(width: Double?, height: Double?) -> MediaOrientation? {
+        guard let w = width, let h = height, w > 0, h > 0 else { return nil }
+        if abs(w - h) < 1 { return .square }
+        return h > w ? .vertical : .horizontal
+    }
+}
+
+enum TagCombination: String, CaseIterable, Codable { case all = "包含全部", any = "包含任意", exclude = "排除" }
+struct LibraryQuery: Equatable, Codable {
     var text = ""
     var kind = "全部"
+    var orientation: MediaOrientation? = nil
     var maximumDuration: Double?
     var availability = "全部"
     var combination: TagCombination = .all
     var tags: [String] = []
-    var isActive: Bool { kind != "全部" || maximumDuration != nil || availability != "全部" || !tags.isEmpty }
-    func matches(_ record: MediaRecord, availability state: FileAvailability) -> Bool {
-        if kind == "片段" || kind == "视频" && !record.isVideo || kind == "图片" && record.isVideo { return false }
-        if let limit = maximumDuration, (!record.isVideo || record.duration == nil || record.duration! > limit) { return false }
-        if availability != "全部", availability != state.rawValue { return false }
-        let needle = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !needle.isEmpty, !(URL(fileURLWithPath: record.path).lastPathComponent + " " + record.tags.joined(separator: " ")).localizedStandardContains(needle) { return false }
+
+    /// Space-separated search words (matches agent/videotag_core.py).
+    var tokens: [String] {
+        text.replacingOccurrences(of: "　", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { String($0) }
+    }
+    var isActive: Bool { kind != "全部" || orientation != nil || maximumDuration != nil || availability != "全部" || !tags.isEmpty }
+    var hasConditions: Bool { isActive || !tokens.isEmpty }
+
+    /// Multi-word AND matching with relevance scoring (same weights as agent/videotag_core.py:
+    /// exact leaf tag = 4, tag contains = 3, filename contains = 2). Returns nil when not matched.
+    func relevanceScore(for record: MediaRecord, availability state: FileAvailability, sectionTag: String? = nil) -> Double? {
+        if kind == "片段" || kind == "视频" && !record.isVideo || kind == "图片" && record.isVideo { return nil }
+        if let wantOrientation = orientation, record.orientation != wantOrientation { return nil }
+        if let limit = maximumDuration, (!record.isVideo || record.duration == nil || record.duration! > limit) { return nil }
+        if availability != "全部", availability != state.rawValue { return nil }
+        if let sectionTag, !record.tags.contains(where: { TagPath.includes(sectionTag, $0) }) { return nil }
         let hits = tags.map { parent in record.tags.contains { TagPath.includes(parent, $0) } }
         switch combination {
-        case .all: return hits.allSatisfy { $0 }
-        case .any: return hits.isEmpty || hits.contains(true)
-        case .exclude: return !hits.contains(true)
+        case .all: guard hits.allSatisfy({ $0 }) else { return nil }
+        case .any: guard hits.isEmpty || hits.contains(true) else { return nil }
+        case .exclude: guard !hits.contains(true) else { return nil }
         }
+        var score = 0.0
+        let words = tokens
+        if words.isEmpty {
+            score = 1.0
+        } else {
+            let name = URL(fileURLWithPath: record.path).lastPathComponent.lowercased()
+            let lowerTags = record.tags.map { $0.lowercased() }
+            for word in words {
+                let needle = word.lowercased()
+                var best = 0.0
+                for low in lowerTags {
+                    let leaf = low.split(separator: "/").last.map(String.init) ?? low
+                    if leaf == needle { best = max(best, 4.0) }
+                    else if low.contains(needle) { best = max(best, 3.0) }
+                }
+                if best < 2.0 && name.contains(needle) { best = 2.0 }
+                guard best > 0 else { return nil }
+                score += best
+            }
+        }
+        if combination != .exclude {
+            for want in tags {
+                if record.tags.contains(want) { score += 3.0 }
+                else if record.tags.contains(where: { TagPath.includes(want, $0) }) { score += 2.0 }
+            }
+        }
+        return score
+    }
+
+    func matches(_ record: MediaRecord, availability state: FileAvailability) -> Bool {
+        relevanceScore(for: record, availability: state) != nil
     }
 }
 

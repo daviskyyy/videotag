@@ -106,7 +106,7 @@ struct GridSortTests {
         model.records = [record("a", "视频10.mp4", collected: 1, tags: ["卧室"]), record("b", "视频2.mp4", collected: 2, tags: ["卧室"]),
                          record("c", "视频1.mp4", collected: 3, tags: ["客厅"])]
         model.applyFilters()
-        try check(model.assets.map(\.id) == ["a", "b", "c"], "默认按收录时间、最早在前（与原先顺序一致）")
+        try check(model.assets.map(\.id) == ["c", "b", "a"], "无条件时默认按收录时间、最新在前")
         model.selection = ["b"]; model.previewID = "b"
         model.sort = LibrarySort(key: .name, ascending: true)
         try check(model.assets.map(\.id) == ["c", "b", "a"], "切换排序后网格顺序更新")

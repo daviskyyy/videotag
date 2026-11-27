@@ -30,7 +30,7 @@ final class LibraryModel: ObservableObject {
     @Published private(set) var tagTree = TagTree()
     @Published private(set) var expandedTagPaths: Set<String> = []
     @Published private(set) var visibleTagRows: [TagTreeNode] = []
-    @Published private(set) var sidebarReveal: TagRevealRequest?
+    @Published var sidebarReveal: TagRevealRequest?
     @Published private(set) var untaggedCount = 0
     @Published var thumbnails: [String: NSImage] = [:]
     @Published var durations: [String: Double] = [:]
@@ -73,17 +73,21 @@ final class LibraryModel: ObservableObject {
     @Published var sort = LibrarySort() {
         didSet {
             guard sort != oldValue else { return }
+            hasExplicitSort = sort.key != .relevance
             sort.save(sortDefaults); applyFilters()
             // Keep the same UUIDs selected and bring the previewed one back into view.
             if let id = previewID ?? assets.first(where: { selection.contains($0.id) })?.id { gridReveal = AssetRevealRequest(assetID: id) }
         }
     }
+    var hasExplicitSort = false
+    @Published var savedSearches: [SavedSearch] = []
+    let savedSearchStore: SavedSearchStore
     private let sortDefaults: UserDefaults?
     let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies", isDirectory: true)
     let isDiscovery: Bool
     let store: LibraryStore?
     private let tagHistory: TagUsageHistory
-    private let tagExpansion: TagTreeExpansion
+    let tagExpansion: TagTreeExpansion
     private var suppressTagFilters = false
     var clipDrafts: [String: ClipDraft] = [:]
     private var task: Task<Void, Never>?
@@ -134,11 +138,15 @@ final class LibraryModel: ObservableObject {
     var selectedRecords: [MediaRecord] { records.filter { selection.contains($0.id) } }
     var selectedTags: [String] { Array(Set(selectedRecords.flatMap(\.tags))).sorted() }
 
-    init(discovery: Bool = false, store: LibraryStore? = nil, sidebarDefaults: UserDefaults? = nil, sortDefaults: UserDefaults? = nil) {
+    init(discovery: Bool = false, store: LibraryStore? = nil, sidebarDefaults: UserDefaults? = nil, sortDefaults: UserDefaults? = nil, savedSearchDefaults: UserDefaults? = nil) {
         isDiscovery = discovery
         let sortStore = sortDefaults ?? (store == nil && !discovery ? UserDefaults.standard : nil)
         self.sortDefaults = sortStore
-        sort = LibrarySort.load(sortStore)
+        let loadedSort = LibrarySort.loadWithOrigin(sortStore)
+        sort = loadedSort.sort
+        hasExplicitSort = loadedSort.explicit
+        savedSearchStore = SavedSearchStore(defaults: savedSearchDefaults ?? (store == nil && !discovery ? UserDefaults.standard : nil))
+        savedSearches = savedSearchStore.items
         tagHistory = TagUsageHistory(defaults: store == nil && !discovery ? .standard : nil)
         recentTagPaths = tagHistory.paths
         tagExpansion = TagTreeExpansion(defaults: sidebarDefaults ?? (store == nil && !discovery ? .standard : nil))
@@ -157,20 +165,52 @@ final class LibraryModel: ObservableObject {
         if case .batch(let id) = section { batchIDs = (try? store?.importBatchIDs(id)) ?? [] } else { batchIDs = [] }
         var sectionTag: String?
         if case .tag(let path) = section { sectionTag = path }
-        // Filter first, then sort; segment cards follow their parent's position.
+        let activeSort = effectiveSort
         var result: [LibraryAsset] = []
-        for record in sort.sorted(records) {
-            switch section {
-            case .untagged: if !record.tags.isEmpty || !record.allSegments.isEmpty { continue }
-            case .batch: if !batchIDs.contains(record.id) { continue }
-            case .all, .tag: break
+        if activeSort.key == .relevance {
+            // Rank by relevance score, breaking ties by segment-first, newest collected, name, UUID (same as agent).
+            var ranked: [(asset: LibraryAsset, score: Double, isSegment: Bool, collectedAt: Double, name: String)] = []
+            for record in records {
+                switch section {
+                case .untagged: if !record.tags.isEmpty || !record.allSegments.isEmpty { continue }
+                case .batch: if !batchIDs.contains(record.id) { continue }
+                case .all, .tag: break
+                }
+                let state = availability[record.id] ?? .missing
+                let fileName = URL(fileURLWithPath: record.path).lastPathComponent
+                if let score = query.relevanceScore(for: record, availability: state, sectionTag: sectionTag) {
+                    ranked.append((record.asset, score, false, record.collectedAt, fileName))
+                }
+                for segment in record.allSegments {
+                    if let score = query.relevanceScore(for: segment, parent: record, availability: state, sectionTag: sectionTag) {
+                        ranked.append((segmentAsset(segment, parent: record), score, true, record.collectedAt, fileName))
+                    }
+                }
             }
-            let state = availability[record.id] ?? .missing
-            var whole = query.matches(record, availability: state)
-            if let sectionTag, !record.tags.contains(where: { TagPath.includes(sectionTag, $0) }) { whole = false }
-            if whole { result.append(record.asset) }
-            for segment in record.allSegments where query.matchesSegment(segment, parent: record, availability: state, sectionTag: sectionTag) {
-                result.append(segmentAsset(segment, parent: record))
+            ranked.sort { a, b in
+                if a.score != b.score { return a.score > b.score }
+                if a.isSegment != b.isSegment { return a.isSegment }
+                if a.collectedAt != b.collectedAt { return a.collectedAt > b.collectedAt }
+                let byName = a.name.localizedStandardCompare(b.name)
+                if byName != .orderedSame { return byName == .orderedAscending }
+                return a.asset.id < b.asset.id
+            }
+            result = ranked.map(\.asset)
+        } else {
+            // Filter first, then sort; segment cards follow their parent's position.
+            for record in activeSort.sorted(records) {
+                switch section {
+                case .untagged: if !record.tags.isEmpty || !record.allSegments.isEmpty { continue }
+                case .batch: if !batchIDs.contains(record.id) { continue }
+                case .all, .tag: break
+                }
+                let state = availability[record.id] ?? .missing
+                if query.relevanceScore(for: record, availability: state, sectionTag: sectionTag) != nil {
+                    result.append(record.asset)
+                }
+                for segment in record.allSegments where query.matchesSegment(segment, parent: record, availability: state, sectionTag: sectionTag) {
+                    result.append(segmentAsset(segment, parent: record))
+                }
             }
         }
         assets = result
@@ -210,7 +250,7 @@ final class LibraryModel: ObservableObject {
         tagExpansion.toggle(tag, in: tagTree)
         refreshVisibleTags()
     }
-    private func refreshVisibleTags() {
+    func refreshVisibleTags() {
         expandedTagPaths = tagExpansion.paths
         visibleTagRows = tagTree.visibleRows(expanded: expandedTagPaths)
     }
@@ -391,6 +431,7 @@ final class LibraryModel: ObservableObject {
             tagExpansion.remap(plan)
             if case .tag(let path) = section { section = .tag(plan.remap(path)) }
             var updated = query; updated.tags = plan.remapped(updated.tags); query = updated
+            savedSearchStore.remap(plan); savedSearches = savedSearchStore.items
         } else {
             tagHistory.record([plan.target]); recentTagPaths = tagHistory.paths
         }
@@ -409,6 +450,9 @@ final class LibraryModel: ObservableObject {
             let snapshot = try store.tagSnapshot(tag)
             try store.deleteTag(tag)
             if case .tag(let selected) = section, TagPath.includes(tag, selected) { section = .all }
+            if query.tags.contains(where: { TagPath.includes(tag, $0) }) {
+                query.tags.removeAll { TagPath.includes(tag, $0) }
+            }
             try reloadRecords()
             let detail = snapshot.assetCount + snapshot.segmentCount == 0 ? "" : "，从 \(snapshot.assetCount) 项素材" + (snapshot.segmentCount > 0 ? "和 \(snapshot.segmentCount) 个片段" : "") + "上移除"
             notify("已删除 #\(tag)" + (snapshot.paths.count > 1 ? " 及 \(snapshot.paths.count - 1) 个子标签" : "") + detail, undoTitle: "删除标签 #" + tag) {
