@@ -40,6 +40,8 @@ final class LibraryModel: ObservableObject {
     @Published var previewID: String?
     @Published var previewOpen = false
     @Published var previewRevision = UUID()
+    @Published var tagInputFocus: TagFocusRequest?
+    let previewMedia = ClipModel()
     @Published var clipSaveResult: ClipSaveResult?
     @Published var gridReveal: AssetRevealRequest?
     @Published var cellWidth = 180.0

@@ -8,13 +8,14 @@ struct TagInput: View {
     var excluded: Set<String> = []
     var allowsCreation = true
     var showsHint = true
+    var focusRequest: TagFocusRequest? = nil
     let submit: (String) -> Bool
     @State private var validation = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             NativeTagInput(text: $text, validation: $validation, suggestions: suggestions, recent: recent,
-                           excluded: excluded, allowsCreation: allowsCreation, submit: submit).frame(height: 28)
+                           excluded: excluded, allowsCreation: allowsCreation, focusRequest: focusRequest, submit: submit).frame(height: 28)
             if showsHint {
                 Text(validation.isEmpty ? "输入 # 选择或新建标签 · ↑↓ 选择 · 回车确认" : validation)
                     .font(.caption2).foregroundStyle(validation.isEmpty ? Color.secondary : Color.orange)
@@ -22,6 +23,11 @@ struct TagInput: View {
             }
         }
     }
+}
+
+struct TagFocusRequest: Equatable {
+    let id = UUID()
+    var prefillHash: Bool = true
 }
 
 struct NativeTagInput: NSViewRepresentable {
@@ -32,6 +38,7 @@ struct NativeTagInput: NSViewRepresentable {
     let recent: [String]
     let excluded: Set<String>
     let allowsCreation: Bool
+    var focusRequest: TagFocusRequest? = nil
     let submit: (String) -> Bool
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -41,6 +48,10 @@ struct NativeTagInput: NSViewRepresentable {
         coordinator.parent = self
         field.isEnabled = enabled
         field.toolTip = validation.isEmpty ? nil : validation
+        if let request = focusRequest, coordinator.lastFocusID != request.id {
+            coordinator.lastFocusID = request.id
+            DispatchQueue.main.async { coordinator.focus(prefillHash: request.prefillHash) }
+        }
         guard (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
         if field.stringValue != text { field.stringValue = text }
         // Do not publish SwiftUI validation state during a view update.
@@ -50,6 +61,7 @@ struct NativeTagInput: NSViewRepresentable {
 
     final class Coordinator: NSObject, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
         var parent: NativeTagInput
+        var lastFocusID: UUID?
         private(set) var state = TagCompletionState()
         private weak var field: CompletionTextField?
         private var panel: CompletionPanel?
@@ -72,6 +84,21 @@ struct NativeTagInput: NSViewRepresentable {
             field.detached = { [weak self] in self?.finishEditing() }
             self.field = field
             return field
+        }
+
+        func focus(prefillHash: Bool) {
+            guard let field, field.isEnabled, let window = field.window else { return }
+            window.makeFirstResponder(field)
+            if prefillHash, field.stringValue.isEmpty {
+                field.stringValue = "#"
+                parent.text = "#"
+            }
+            if let editor = field.currentEditor() {
+                editor.string = field.stringValue
+                editor.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
+            }
+            watchEditingClicks()
+            refresh(reopen: true)
         }
 
         func controlTextDidBeginEditing(_ obj: Notification) { watchEditingClicks(); refresh(reopen: true) }

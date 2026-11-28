@@ -23,7 +23,8 @@ extension LibraryModel {
             clipDrafts.removeValue(forKey: record.id)
             try reloadRecords()
             openSegment(segment.id)
-            notify("已标记片段 \(segment.rangeText)，可以用 # 给它加标签", undoTitle: "标记片段") { [weak self] in
+            requestTagInputFocus(prefillHash: true)
+            notify("已标记片段 \(segment.rangeText)，可以直接输入标签", undoTitle: "标记片段") { [weak self] in
                 try store.deleteSegments(ids: [segment.id])
                 if self?.previewID == segment.id { self?.previewID = record.id }
             }
@@ -55,12 +56,22 @@ extension LibraryModel {
     @discardableResult
     func updateSegmentRange(_ id: String, start: Double, end: Double) -> Bool {
         guard let store, let segment = segmentIndex[id] else { return false }
+        let oldStart = segment.start, oldEnd = segment.end
+        guard abs(oldStart - start) > 0.005 || abs(oldEnd - end) > 0.005 else { return true }
         do {
             try store.updateSegment(id: id, start: start, end: end, label: segment.label)
             try reloadRecords()
-            status = "片段范围已更新为 \(Segment.clock(start))–\(Segment.clock(end))；之前生成的片段文件保留不动"
             if let updated = segmentIndex[id] { Task { await refreshThumbnail(updated) } }
             prepareSegmentFiles([id])
+            notify("片段范围已自动保存：\(Segment.clock(start))–\(Segment.clock(end))", undoTitle: "调整片段范围") { [weak self] in
+                try store.updateSegment(id: id, start: oldStart, end: oldEnd, label: self?.segmentIndex[id]?.label ?? segment.label)
+                if let self {
+                    Task { @MainActor in
+                        if let restored = self.segmentIndex[id] { await self.refreshThumbnail(restored) }
+                        self.prepareSegmentFiles([id])
+                    }
+                }
+            }
             return true
         } catch { self.error = error.localizedDescription; return false }
     }

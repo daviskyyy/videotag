@@ -28,24 +28,36 @@ struct TagEditor: View {
     @ObservedObject var model: LibraryModel
     let ids: Set<String>
     @State private var input = ""
-    var tags: [String] { Array(Set(ids.flatMap { model.tags(for: $0) })).sorted() }
+    private var summary: BatchTagSummary { BatchTagSummary(ids: ids) { model.tags(for: $0) } }
     private var isSegments: Bool { !ids.isEmpty && ids.allSatisfy { model.segment($0) != nil } }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(ids.count > 1 ? "标签 · 已选 \(ids.count) 项" : isSegments ? "片段标签" : "标签").font(.headline)
-            TagInput(text: $input, suggestions: model.tagPaths, recent: model.recentTagPaths, excluded: commonTags, showsHint: false) { tag in
+            Text(ids.count > 1 ? "批量标签 · \(ids.count) 项" : isSegments ? "片段标签" : "标签").font(.headline)
+            TagInput(text: $input, suggestions: model.tagPaths, recent: model.recentTagPaths, excluded: summary.commonSet, showsHint: false, focusRequest: model.tagInputFocus) { tag in
                 model.changeTags(ids: ids, add: [tag])
             }.id(ids.sorted().joined(separator: "|"))
-            if ids.count > 1 { Text("添加或移除会应用于这 \(ids.count) 项素材").font(.caption).foregroundStyle(.secondary) }
-            ForEach(tags, id: \.self) { tag in
-                EditableAssetTagRow(model: model, ids: ids, tag: tag)
+            if ids.count > 1 {
+                if !summary.all.isEmpty {
+                    Text("全部都有（\(summary.all.count)）").font(.caption).foregroundStyle(.secondary).padding(.top, 2)
+                    ForEach(summary.all, id: \.self) { tag in
+                        EditableAssetTagRow(model: model, ids: ids, tag: tag)
+                    }
+                }
+                if !summary.partial.isEmpty {
+                    Text("部分有（\(summary.partial.count)）").font(.caption).foregroundStyle(.secondary).padding(.top, 4)
+                    ForEach(summary.partial) { item in
+                        PartialAssetTagRow(model: model, ids: ids, item: item)
+                    }
+                }
+                if summary.isEmpty {
+                    Text("所选的 \(ids.count) 项还没有标签；输入 # 批量添加").font(.caption).foregroundStyle(.tertiary)
+                }
+            } else {
+                ForEach(summary.all, id: \.self) { tag in
+                    EditableAssetTagRow(model: model, ids: ids, tag: tag)
+                }
             }
         }.onChange(of: ids) { _, _ in input = "" }
-    }
-    private var commonTags: Set<String> {
-        let lists = ids.map { model.tags(for: $0) }
-        guard let first = lists.first else { return [] }
-        return lists.dropFirst().reduce(Set(first)) { $0.intersection($1) }
     }
 }
 
@@ -156,62 +168,70 @@ struct CollectionSheet: View {
 
 struct LibraryPreview: View {
     @ObservedObject var model: LibraryModel
+    @ObservedObject var media: ClipModel
     let asset: LibraryAsset?
-    @StateObject private var media = ClipModel()
     @State private var loadedID: String?
     @State private var mode = ClipSaveMode.segment
     @State private var labelDraft = ""
     @AppStorage("videotag.saveMode") private var preferredMode = ClipSaveMode.segment.rawValue
     @AppStorage("videotag.rememberSaveMode") private var remember = false
+    private var isMultiSelect: Bool { model.selection.count > 1 }
     private var segment: Segment? { asset?.segment.flatMap { model.segment($0.id) } }
     private var parent: MediaRecord? { asset.flatMap { model.parentRecord($0.id) } }
     private var previewKey: String {
-        guard let asset else { return "empty" }
+        guard !isMultiSelect, let asset else { return "empty" }
         let range = segment.map { "\($0.start)-\($0.end)" } ?? ""
         return asset.id + "|" + asset.url.path + "|" + range + "|" + (model.availability[asset.id]?.rawValue ?? "") + "|" + model.previewRevision.uuidString
     }
-    private var rangeChanged: Bool {
-        guard let segment, media.url != nil else { return false }
-        return abs(media.start - segment.start) > 0.005 || abs(media.end - segment.end) > 0.005
-    }
     var body: some View {
         VStack(spacing: 0) {
-            PreviewHeader(model: model, asset: asset)
-            if let asset {
-                VStack(spacing: 10) {
-                    PreviewSurface(media: media, image: model.thumbnails[asset.id] ?? asset.segment.flatMap { model.thumbnails[$0.assetID] }, isVideo: asset.isVideo)
-                    if asset.isVideo {
-                        RangeTrack(model: media).disabled(media.url == nil)
-                        if let parent, !parent.allSegments.isEmpty, media.url != nil {
-                            SegmentStrip(segments: parent.allSegments, duration: media.duration, current: segment?.id) { model.openSegment($0) }
-                        }
-                        if let segment { segmentControls(segment) } else { wholeControls(asset) }
-                    }
-                }.padding(.horizontal, 16).padding(.bottom, 12)
+            if isMultiSelect {
+                BatchInspectorHeader(model: model, ids: model.selection)
                 Divider()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if let segment, let parent { inheritedTags(segment, parent) }
-                        TagEditor(model: model, ids: model.selection.count > 1 && model.selection.contains(asset.id) ? model.selection : [asset.id])
-                    }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                    TagEditor(model: model, ids: model.selection)
+                        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 }
-            } else if !model.selection.isEmpty {
-                ScrollView { TagEditor(model: model, ids: model.selection).padding(16) }
             } else {
-                Spacer()
-                VStack(spacing: 8) {
-                    Image(systemName: "rectangle.on.rectangle.angled").font(.system(size: 28)).foregroundStyle(.tertiary)
-                    Text("选择素材查看预览").foregroundStyle(.secondary)
-                    Text("拖动下方把手选一段，标记为片段，再用 # 给它打标签").font(.caption).foregroundStyle(.tertiary).multilineTextAlignment(.center)
-                }.padding(.horizontal, 30)
-                Spacer()
+                PreviewHeader(model: model, asset: asset)
+                if let asset {
+                    VStack(spacing: 10) {
+                        PreviewSurface(media: media, image: model.thumbnails[asset.id] ?? asset.segment.flatMap { model.thumbnails[$0.assetID] }, isVideo: asset.isVideo)
+                        if asset.isVideo {
+                            RangeTrack(model: media) {
+                                if let segment {
+                                    model.updateSegmentRange(segment.id, start: media.start, end: media.end)
+                                }
+                            }.disabled(media.url == nil)
+                            if let parent, !parent.allSegments.isEmpty, media.url != nil {
+                                SegmentStrip(segments: parent.allSegments, duration: media.duration, current: segment?.id) { model.openSegment($0) }
+                            }
+                            if let segment { segmentControls(segment) } else { wholeControls(asset) }
+                        }
+                    }.padding(.horizontal, 16).padding(.bottom, 12)
+                    Divider()
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            if let segment, let parent { inheritedTags(segment, parent) }
+                            TagEditor(model: model, ids: [asset.id])
+                        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else {
+                    Spacer()
+                    VStack(spacing: 8) {
+                        Image(systemName: "rectangle.on.rectangle.angled").font(.system(size: 28)).foregroundStyle(.tertiary)
+                        Text("选择素材查看预览").foregroundStyle(.secondary)
+                        Text("按 I/O 或拖动把手选一段，回车标记为片段，再用 # 打标签").font(.caption).foregroundStyle(.tertiary).multilineTextAlignment(.center)
+                    }.padding(.horizontal, 30)
+                    Spacer()
+                }
             }
         }.frame(width: 350).background(.background)
             .task(id: previewKey) {
-                saveDraft(); media.clear(); loadedID = asset?.id
+                saveDraft(); media.clear(); loadedID = isMultiSelect ? nil : asset?.id
                 mode = remember ? (ClipSaveMode(rawValue: preferredMode) ?? .segment) : .segment
                 labelDraft = segment?.label ?? ""
-                guard let asset, asset.isVideo, model.availability[asset.id] == .available else { return }
+                guard !isMultiSelect, let asset, asset.isVideo, model.availability[asset.id] == .available else { return }
                 do {
                     try await media.load(asset.url)
                     try Task.checkCancellation()
@@ -251,12 +271,12 @@ struct LibraryPreview: View {
                 Button(mode.rawValue) { save(asset) }.buttonStyle(.borderedProminent)
                     .help(mode.help)
             } else if media.url != nil {
-                Text("拖动两端把手选取一段").font(.caption).foregroundStyle(.tertiary)
+                Text("拖动把手或按 I / O 设起止，回车标记片段").font(.caption).foregroundStyle(.tertiary)
             }
         }.frame(height: 30)
     }
 
-    // Segment: rename, adjust range, get the 剪映 file, or delete.
+    // Segment: rename, auto-saved range, get the 剪映 file, or delete.
     @ViewBuilder private func segmentControls(_ segment: Segment) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -272,13 +292,9 @@ struct LibraryPreview: View {
                 .onSubmit { model.renameSegment(segment.id, label: labelDraft) }
                 .onChange(of: segment.id) { _, _ in labelDraft = model.segment(segment.id)?.label ?? "" }
             HStack(spacing: 8) {
-                if rangeChanged {
-                    Button("更新片段范围") { model.updateSegmentRange(segment.id, start: media.start, end: media.end) }.buttonStyle(.borderedProminent)
-                    Button("还原") { media.start = segment.start; media.end = segment.end; media.seek(segment.start) }
-                } else {
-                    segmentFileButton(segment)
-                }
+                segmentFileButton(segment)
                 Spacer()
+                Text("改范围自动保存").font(.caption2).foregroundStyle(.tertiary)
                 Button(role: .destructive) { model.deleteSegments([segment.id]) } label: { Image(systemName: "trash") }
                     .buttonStyle(.plain).foregroundStyle(.secondary).help("删除片段（原视频和已生成的文件都保留）")
             }.frame(height: 28)
@@ -528,9 +544,10 @@ struct LibraryView: View {
                             .animation(TagStyle.reduceMotion ? nil : .easeOut(duration: 0.18), value: model.selection.isEmpty)
                     }
             }.frame(minWidth: 430)
-            if model.previewOpen { Divider(); LibraryPreview(model: model, asset: model.preview) }
+            if model.previewOpen { Divider(); LibraryPreview(model: model, media: model.previewMedia, asset: model.preview) }
             }
-        }.disabled(model.mediaBusy).tint(VideotagPalette.accent).frame(minWidth: 1050, minHeight: 680).preferredColorScheme(.light)
+        }.background(KeyboardShortcutMonitor(model: model))
+            .disabled(model.mediaBusy).tint(VideotagPalette.accent).frame(minWidth: 1050, minHeight: 680).preferredColorScheme(.light)
             // Keep both controls in the native window toolbar, outside the
             // conditional columns. AppKit owns titlebar dragging and double-clicks.
             .toolbar(removing: .title)

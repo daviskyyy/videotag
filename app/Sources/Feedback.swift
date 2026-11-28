@@ -154,8 +154,8 @@ struct SelectionBar: View {
         HStack(spacing: 14) {
             Text("已选 \(model.selection.count) 项").font(.callout.weight(.semibold))
             Divider().frame(height: 16)
-            Button { model.previewOpen = true } label: { Label("打标签", systemImage: "number") }
-                .help("在右侧检查器里用 # 给所选项加标签")
+            Button { model.requestTagInputFocus(prefillHash: true) } label: { Label("打标签", systemImage: "number") }
+                .help("在右侧检查器里用 # 给所选项加标签（快捷键 #）")
             Label(preparing > 0 ? "片段文件准备中 \(segments.count - preparing)/\(segments.count)" : "拖动卡片到剪映", systemImage: preparing > 0 ? "hourglass" : "arrow.up.forward.app")
                 .foregroundStyle(.secondary).help("整条素材交付原文件；片段交付长期保留的片段文件")
             Spacer(minLength: 8)
